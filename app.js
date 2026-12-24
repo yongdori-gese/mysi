@@ -1,0 +1,1016 @@
+/* 몇시끝 — 화면과 동작 */
+(() => {
+'use strict';
+const C = window.Core, MIN = C.MIN;
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const now = () => Date.now();
+const VERSION = '1.2.1';
+
+/* ================= 저장 ================= */
+const KEY = 'mysi.state';
+let S, storageOk = true, backupOk = true;
+const ls = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } } };
+function idb() {
+  return new Promise((ok, no) => {
+    let r; try { r = indexedDB.open('mysi', 1); } catch (e) { return no(e); }
+    r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+  });
+}
+async function kv(mode, fn) {
+  const db = await idb();
+  return new Promise((ok, no) => { const tx = db.transaction('kv', mode), q = fn(tx.objectStore('kv')); tx.oncomplete = () => { db.close(); ok(q && q.result); }; tx.onerror = tx.onabort = () => { db.close(); no(tx.error); }; });
+}
+const kvGet = k => kv('readonly', s => s.get(k)).catch(() => undefined);
+const kvSet = (k, v) => kv('readwrite', s => s.put(v, k)).catch(() => {});
+const kvDel = k => kv('readwrite', s => s.delete(k)).catch(() => {});
+
+let mirrorT;
+function save() {
+  S.at = now(); const json = JSON.stringify(S);
+  storageOk = ls.set(KEY, json); // 여기가 막히면 두 번째 저장소에 바로 쓴다
+  clearTimeout(mirrorT); mirrorT = setTimeout(() => backup(json), storageOk ? 1500 : 0);
+}
+// 매일 하나씩, 최근 7일치 사본을 다른 저장소에도 남긴다.
+async function backup(json) {
+  const k = 'snap-' + today(); const at = S.at;
+  // 다른 창이 더 새로 쓴 사본은 덮지 않는다
+  backupOk = await kv('readwrite', s => { const g = s.get(k); g.onsuccess = () => { const m = /"at":(\d+)[,}][^{}]*$/.exec(g.result || ''); if (!m || +m[1] <= at) s.put(json, k); }; }).then(() => true, () => false); if (!storageOk && !backupOk) render();
+  const keys = await kv('readonly', s => s.getAllKeys()).catch(() => []);
+  for (const x of (keys || []).filter(x => String(x).startsWith('snap-')).sort().slice(0, -7)) kvDel(x);
+}
+async function load() {
+  const raw = ls.get(KEY); let s = null;
+  if (raw) { try { s = C.normalize(JSON.parse(raw)); } catch (e) { ls.set(KEY + '.broken', raw); } }
+  const keys = await kv('readonly', s => s.getAllKeys()).catch(() => []);
+  for (const k of (keys || []).filter(x => String(x).startsWith('snap-')).sort().reverse()) {
+    let b = null; try { b = C.normalize(JSON.parse(await kvGet(k))); } catch (e) {}
+    if (!b) continue;
+    if (!s) { s = b; setTimeout(() => toast('저장된 사본에서 기록을 되살렸어요.'), 600); }
+    else if (s.at && b.at > s.at) s = b; // 저장 공간이 모자라 두 번째 저장소에만 쓴 경우
+    break;
+  }
+  return s || C.fresh();
+}
+
+/* ================= 상태 도우미 ================= */
+const today = () => C.dayKey(now(), S.settings.startHour);
+const subj = id => S.subjects.find(s => s.id === id) || (S.gone || []).find(s => s.id === id) || { id: null, name: '기타', color: 'x' };
+const col = id => `--c:var(--c${subj(id).color})`;
+const task = id => S.tasks.find(t => t.id === id);
+const day = k => S.days[k] || (S.days[k] = {});
+const maxOrder = k => C.tasksOn(S, k).reduce((m, t) => Math.max(m, t.o || 0), 0);
+const carry = () => { const k = today(); return S.tasks.filter(t => !t.done && !t.rid && !t.dropped && t.date < k).sort((a, b) => a.date < b.date ? -1 : 1); };
+
+// 계획을 바꾼 만큼은 '밀린 시간'으로 치지 않도록 기준 시각도 같이 옮긴다.
+function commit(fn, opt = {}) {
+  if (!opt.undo) hideUndo();
+  const k = today(), prev = opt.undo ? JSON.stringify(S) : null, d = day(k);
+  const before = opt.plan && d.base ? C.forecast(S, k, now()) : null;
+  const r = fn();
+  if (before) { const after = C.forecast(S, k, now()); if (!before.empty && !after.empty) d.base += after.end - before.end; else if (before.empty && !after.empty) d.base = after.end; }
+  save(); render();
+  if (opt.undo) toast(opt.undo, '되돌리기', () => { S = C.normalize(JSON.parse(prev)); save(); afterTimer(); render(); });
+  return r;
+}
+function ensureRoutines() {
+  const k = today(), d = day(k), seen = d.routines || (d.routines = []), w = C.dowOf(k); let add = 0;
+  for (const r of S.routines) if (r.days.includes(w) && !seen.includes(r.id)) { if (!same(r, k)) S.tasks.push(fromRoutine(r, k, maxOrder(k) + 1)); seen.push(r.id); add++; }
+  if (add) save();
+}
+const same = (r, k) => S.tasks.some(t => t.date === k && t.title.replace(/\s/g, '') === r.title.replace(/\s/g, ''));
+const fromRoutine = (r, k, o) => ({ id: C.uid(), rid: r.id, date: k, subjectId: r.subjectId, title: r.title, est: r.est, at: r.at, must: r.must, amount: r.amount, unit: r.unit, link: r.link, o });
+// 앞으로의 날짜는 반복 할 일을 넣은 것처럼 미리 계산한다.
+function preview(k) {
+  if (k <= today()) return S;
+  const w = C.dowOf(k), v = S.routines.filter(r => r.days.includes(w) && !same(r, k)).map((r, i) => ({ ...fromRoutine(r, k, 1e6 + i), virtual: true }));
+  return { ...S, tasks: S.tasks.concat(v) };
+}
+
+/* ================= 타이머 ================= */
+const runMs = a => S.sessions.reduce((t, x) => x.run === a.id ? t + x.e - x.s : t, 0) + (a.runFrom ? now() - a.runFrom : 0);
+function closeSeg(at) {
+  const a = S.active; if (!a || !a.runFrom) return;
+  if (at - a.runFrom >= 5000) S.sessions.push({ id: C.uid(), run: a.id, taskId: a.taskId, subjectId: a.subjectId, s: a.runFrom, e: at });
+  a.runFrom = null;
+}
+function start({ taskId, subjectId }) {
+  hideUndo();
+  const t = task(taskId), at = now();
+  if (S.active) { if (taskId && S.active.taskId === taskId) { if (!S.active.runFrom) resume(); return openFocus(); } closeSeg(at); }
+  const m = S.settings.mode || { type: 'free' };
+  S.active = { id: C.uid(), taskId: t ? t.id : null, subjectId: t ? t.subjectId : subjectId, runFrom: at, roundMs: 0, round: 1, mode: { ...m } };
+  const d = day(today());
+  if (t && t.date !== today() && !t.done) { t.date = today(); t.o = maxOrder(t.date) + 1; }
+  if (!d.started) { d.started = at; const f = C.forecast(S, today(), at); d.base = f.empty ? null : f.end; }
+  audio(); save(); afterTimer(); render(); openFocus();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+function pause(at = now()) {
+  const a = S.active; if (!a || !a.runFrom) return;
+  a.roundMs = (a.roundMs || 0) + (at - a.runFrom); closeSeg(at); a.pausedAt = at; save(); afterTimer(); render();
+}
+function resume(at = now()) {
+  const a = S.active; if (!a || a.runFrom) return;
+  if (a.restFrom) { a.restFrom = null; a.roundMs = 0; a.round = (a.round || 1) + 1; a.restRang = false; }
+  a.runFrom = at; a.pausedAt = null; audio(); save(); afterTimer(); render();
+}
+// 시각만으로 계산하므로 화면이 꺼져 있었어도 정확하다.
+function reconcile() {
+  const a = S.active; if (!a) return;
+  const t = now(), m = a.mode;
+  if (m.type === 'pomo') {
+    const [w, r] = S.settings.pomo;
+    if (a.runFrom) {
+      const end = a.runFrom + w * MIN - (a.roundMs || 0);
+      if (t >= end) { closeSeg(Math.max(end, S.active.runFrom)); a.restFrom = end; a.restRang = false; if (t - end < 60000) ring(`${w}분 집중 끝. ${r}분 쉬어요.`); save(); afterTimer(); render(); }
+    } else if (a.restFrom && !a.restRang && t >= a.restFrom + r * MIN) { a.restRang = true; if (t - a.restFrom - r * MIN < 60000) ring('쉬는 시간이 끝났어요.'); save(); }
+  } else if (m.type === 'exam' && a.runFrom && !a.rang && runMs(a) - (a.base || 0) >= m.min * MIN) { a.rang = true; save(); ring(`${m.min}분이 다 됐어요.`); }
+}
+function endRun() { // 측정을 닫고 결과를 돌려준다
+  const a = S.active; if (!a) return null;
+  closeSeg(now()); const min = S.sessions.reduce((t, x) => x.run === a.id ? t + x.e - x.s : t, 0) / MIN;
+  S.active = null; save(); afterTimer();
+  return { run: a.id, taskId: a.taskId, subjectId: a.subjectId, min, exam: a.mode.type === 'exam' };
+}
+function finish() {
+  const r = endRun(); closeFocus(); render();
+  if (!r) return;
+  if (r.min < .1) return toast('너무 짧아서 기록하지 않았어요.');
+  stopSheet(r);
+}
+function complete(id) {
+  const t = task(id); if (!t) return;
+  if (t.done) return commit(() => { t.done = null; }, { undo: '다시 할 일로 돌렸어요.' });
+  const prev = JSON.stringify(S);
+  if (S.active && S.active.taskId === id) { endRun(); closeFocus(); }
+  t.done = now(); if (t.amount) t.did = t.amount;
+  if (t.date !== today()) { t.was = t.date; t.date = today(); }
+  marking = id; buzz(14); save(); render(); marking = null;
+  const real = C.spent(S, id, now()), left = C.tasksOn(S, today()).filter(x => !x.done).length;
+  if (real < 1) return toast('끝! 재지 않은 일이에요.', '걸린 시간 적기', () => sessSheet(null, today(), id));
+  toast(real >= 3 && t.est ? `예상 ${C.dur(t.est)}, 실제 ${C.dur(real)}` : left ? `끝! ${left}개 남았어요.` : '오늘 할 일을 다 끝냈어요.', '되돌리기', () => { S = C.normalize(JSON.parse(prev)); save(); afterTimer(); render(); });
+}
+let marking = null;
+
+/* 화면 꺼짐 방지, 소리, 진동, 알림 */
+let lock = null, ac = null, noise = null;
+async function wake() {
+  const need = $('#focus').open && S.active && document.visibilityState === 'visible';
+  try {
+    if (need && !lock && navigator.wakeLock) { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => { lock = null; }); }
+    else if (!need && lock) { await lock.release(); lock = null; }
+  } catch (e) { lock = null; }
+}
+function audio() { try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); } catch (e) {} return ac; }
+const buzz = p => { if (S.settings.vibrate && navigator.vibrate) try { navigator.vibrate(p); } catch (e) {} };
+function ring(msg) {
+  buzz([180, 90, 180]); toast(msg);
+  if (S.settings.sound && audio()) [0, .28, .56].forEach((d, i) => {
+    const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime + d; o.frequency.value = [660, 660, 880][i];
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(.25, t + .02); g.gain.exponentialRampToValueAtTime(.001, t + .5); o.connect(g).connect(ac.destination); o.start(t); o.stop(t + .55);
+  });
+  if (S.settings.notify && document.visibilityState !== 'visible') swReg.then(r => r && r.showNotification(msg, { tag: 'ring', icon: 'icons/icon-192.png', badge: 'icons/badge.png', vibrate: [200, 100, 200] })).catch(() => {});
+}
+function playNoise(kind) {
+  if (noise) { noise.src.stop(); noise = null; }
+  if (!kind || !audio()) return;
+  const n = ac.sampleRate * 8, f = ac.sampleRate, buf = ac.createBuffer(1, n + f, f), d = buf.getChannelData(0); let b = 0, p = [0, 0, 0];
+  for (let i = 0; i < n + f; i++) {
+    const w = Math.random() * 2 - 1;
+    if (kind === 'white') d[i] = w * .12;
+    else if (kind === 'brown') { b = (b + .02 * w) / 1.02; d[i] = b * 2.2; }
+    else { p[0] = .99765 * p[0] + w * .099; p[1] = .963 * p[1] + w * .2965; p[2] = .57 * p[2] + w * 1.0527; d[i] = (p[0] + p[1] + p[2] + w * .1848) * .05; }
+  }
+  for (let i = 0; i < f; i++) d[i] = d[i] * (i / f) + d[n + i] * (1 - i / f); // 이음새 없애기
+  const src = ac.createBufferSource(), g = ac.createGain(); src.buffer = buf; src.loop = true; src.loopEnd = n / f; g.gain.value = .6; src.connect(g).connect(ac.destination); src.start();
+  noise = { kind, src };
+}
+let swReg = Promise.resolve(null);
+async function notifyTimer() {
+  const r = await swReg.catch(() => null); if (!r || !r.showNotification) return;
+  try {
+    const a = S.active;
+    if (!a || !S.settings.notify || Notification.permission !== 'granted') { (await r.getNotifications({ tag: 'timer' })).forEach(n => n.close()); return; }
+    const t = task(a.taskId), on = !!a.runFrom;
+    await r.showNotification(t ? t.title : subj(a.subjectId).name, {
+      body: on ? `${C.clockText(a.runFrom)}부터 측정하고 있어요` : a.restFrom ? '쉬는 시간이에요' : '잠깐 멈췄어요', tag: 'timer', silent: true, requireInteraction: true, icon: 'icons/icon-192.png', badge: 'icons/badge.png', timestamp: a.runFrom || now(),
+      actions: [{ action: on ? 'pause' : 'resume', title: on ? '일시정지' : '이어서' }, { action: 'finish', title: '끝내기' }]
+    });
+  } catch (e) { /* 알림을 못 써도 측정에는 영향 없음 */ }
+}
+function afterTimer() { notifyTimer(); wake(); if (!S.active && noise) playNoise(null); }
+async function readCmds() { // 알림창 버튼으로 누른 것 반영
+  const q = await kvGet('cmds'); if (!q || !q.length) return;
+  await kvDel('cmds');
+  for (const c of q) { const a = S.active; if (!a) break; if (c.type === 'pause' && a.runFrom && c.at > a.runFrom) pause(c.at); if (c.type === 'resume' && !a.runFrom) resume(c.at); }
+}
+
+/* ================= 그림 조각 ================= */
+const I = {
+  play: '<svg viewBox="0 0 38 38" aria-hidden="true"><circle cx="19" cy="19" r="17.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M15.5 12.5v13l10.5-6.5z" fill="currentColor"/></svg>',
+  live: '<svg viewBox="0 0 38 38" aria-hidden="true"><circle cx="19" cy="19" r="17.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12.5 21v-4M17 25V13M21.5 23v-8M26 21v-4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
+  p: '<svg viewBox="0 0 26 26" fill="currentColor" aria-hidden="true"><path d="M8 5l13 8-13 8z"/></svg>',
+  pause: '<svg viewBox="0 0 26 26" fill="currentColor" aria-hidden="true"><path d="M7 5h4v16H7zM15 5h4v16h-4z"/></svg>',
+  x: '<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 4l14 14M18 4L4 18"/></svg>',
+  down: '<svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9.5l8 8 8-8"/></svg>',
+  l: '<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3l-8 8 8 8"/></svg>',
+  r: '<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3l8 8-8 8"/></svg>',
+  up: '<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 13.5L11 7l6.5 6.5"/></svg>',
+  dn: '<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 8.5L11 15l6.5-6.5"/></svg>',
+  grip: '<svg viewBox="0 0 22 22" width="22" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h14M4 11h14M4 15h14"/></svg>',
+  wave: '<svg viewBox="0 0 26 26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 11v4M8.5 7v12M13 10v6M17.5 5v16M22 11v4"/></svg>'
+};
+const hmin = min => { min = Math.round(min); return Math.floor(min / 60) + ':' + C.pad(min % 60); };
+const hms = ms => { const s = Math.floor(ms / 1000), h = Math.floor(s / 3600); return (h ? h + ':' + C.pad(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ':' + C.pad(s % 60); };
+const pct = x => Math.max(0, Math.min(100, x)).toFixed(3) + '%';
+
+function ribbon(f, list) {
+  const n = now(), k = today(), H = C.HOUR;
+  let a = Math.min(n, list.length ? list[0].s : n), b = Math.max(f.bed, f.empty ? 0 : f.end, n);
+  a = Math.floor(a / H) * H; b = Math.ceil(b / H) * H; if (b - a < 4 * H) a = b - 4 * H;
+  const x = t => pct((t - a) / (b - a) * 100), bar = (s, e, cls, id) => `<b class="${cls}" style="left:${x(s)};width:${pct((e - s) / (b - a) * 100)};${id ? col(id) : ''}"></b>`;
+  let marks = ''; for (let t = a; t <= b; t += H) marks += `<i style="left:${x(t)}"></i>`;
+  const nx = (n - a) / (b - a) * 100, bx = (f.bed - a) / (b - a) * 100;
+  const lab = (p, txt) => `<span class="lab ${p < 9 ? 'l' : p > 91 ? 'r' : ''}" style="left:${pct(p)}">${txt}</span>`;
+  return `<div class="ribbon" role="img" aria-label="진한 칸은 공부한 시간, 빗금은 남은 할 일을 배치한 시간"><div class="marks">${marks}</div><div class="bar">${f.blocks.map(z => bar(Math.max(z.s, a), Math.min(z.e, b), 'block')).join('')}${list.map(z => bar(z.s, z.e, '', z.subjectId || 'x')).join('')}${f.segs.map(z => bar(z.s, z.e, 'todo', z.subjectId || 'x')).join('')}</div><i class="now" style="left:${x(n)}"></i><i class="bed" style="left:${x(f.bed)}"></i>${Math.abs(nx - bx) > 24 ? lab(nx, '지금') : ''}${lab(bx, '취침 ' + C.clock(f.bed).time)}</div>`;
+}
+
+/* ================= 화면: 오늘 ================= */
+let tab = 'today', ordering = false;
+function heroHtml(f, list, tasks) {
+  const n = now(), d = day(today()), left = tasks.filter(t => !t.done), all = C.sum(list);
+  let ask, big, why = '';
+  if (f.empty) {
+    if (tasks.length) { ask = '오늘 할 일을 다 끝냈어요'; const last = Math.max(...tasks.map(t => t.done || 0)), c = C.clock(last); big = [c.half, c.time]; why = `마지막 할 일을 끝낸 시각이에요. 오늘 <b>${C.dur(all)}</b> 공부했어요.`; }
+    else return `<div class="hero"><p class="ask">오늘 할 일을 넣으면</p><p class="end" aria-hidden="true"><span class="half">몇 시에</span><span class="num" style="opacity:.16">0:00</span></p><p class="why">지금부터 하면 언제 끝나는지 알려 줘요.</p>${list.length || f.blocks.length ? ribbon(f, list) : ''}</div>`;
+  } else {
+    const c = C.clock(f.end); big = [c.half, c.time];
+    ask = S.active && S.active.runFrom ? '이 속도면 이때 끝나요' : d.started ? '지금 이어서 하면 이때 끝나요' : '지금 시작하면 이때 끝나요';
+    why = `${left.length}개, <b>${C.dur(f.work)}</b> 남았어요.`;
+    const slip = d.started && d.base ? Math.round((f.end - d.base) / MIN) : 0, rested = !S.active && list.length ? (n - list[list.length - 1].e) / MIN : 0;
+    if (!d.started) why += ' 미룬 만큼 이 시각도 밀려요.';
+    else if (rested >= 10) why += ` <b>쉰 지 ${C.dur(rested)}</b> 됐어요.`;
+    else if (slip >= 5 && slip < 120) why += ` 처음 시작할 때보다 <b>${C.dur(slip)} 밀렸어요.</b>`;
+    else if (slip <= -5) why += ` 처음 시작할 때보다 <b>${C.dur(-slip)} 앞섰어요.</b>`;
+    else if (f.over < 0) why += ` 취침까지 ${C.dur(-f.over)} 여유가 있어요.`;
+  }
+  return `<div class="hero"><p class="ask">${ask}</p><p class="end"><span class="half">${big[0]}</span><span class="num">${big[1]}</span></p><p class="why">${why}</p>${!f.empty && f.over >= 1 ? `<button class="over" data-a="trim"><span>취침을 ${C.dur(f.over)} 넘겨요</span><span>계획 줄이기</span></button>` : ''}${ribbon(f, list)}</div>`;
+}
+function taskHtml(t, f, spd, used, opt = {}) {
+  const seg = f && f.segs.filter(x => x.id === t.id), a = S.active, run = a && a.taskId === t.id && a.runFrom, u = used.get(t.id) || 0, sp = spd.get(t.subjectId);
+  const m = [];
+  if (t.done) m.push(u >= 1 ? `<span>${t.est ? `예상 ${C.dur(t.est)}, ` : ''}실제 <b>${C.dur(u)}</b></span>` : '<span>측정 없이 완료</span>');
+  else {
+    if (t.est) { const fix = sp && Math.abs(sp.ratio - 1) >= .08 ? t.est * sp.ratio : 0; m.push(`<span>${C.dur(t.est)}${fix ? `, 내 속도로 <b>${C.dur(fix)}</b>` : ''}</span>`); } else m.push(`<span>예상 시간 없음</span>`);
+    if (seg && seg.length) m.push(`<span>${C.clock(seg[0].s).time}~${C.clock(seg[seg.length - 1].e).time}</span>`);
+    if (t.amount && t.did) m.push(`<span>${t.did}/${t.amount}${esc(t.unit)}</span>`);
+    if (u >= 1) m.push(`<span>${C.dur(u)} 함</span>`);
+    if (t.moved >= 2) m.push(`<span class="danger">${t.moved}번 미룸</span>`);
+  }
+  if (t.rid) m.push('<span>반복</span>');
+  if (t.virtual) return `<li class="task"><div class="body" style="padding-left:38px"><span class="name">${esc(t.title)}</span><span class="meta">${m.join('')}</span></div></li>`;
+  return `<li class="task${t.done ? ' done' : ''}${run ? ' running' : ''}${marking === t.id ? ' marking' : ''}" data-id="${t.id}">
+<button class="box" data-a="done" data-id="${t.id}" role="checkbox" aria-checked="${!!t.done}" aria-label="${esc(t.title)} 완료"><i></i></button>
+<button class="body" data-a="edit" data-id="${t.id}"><span class="name">${t.must && !t.done ? '<span class="must">필수</span>' : ''}<span class="tx">${esc(t.title)}</span></span><span class="meta">${m.join('')}</span></button>
+${opt.order && !t.done ? `<span class="grip" data-grip aria-hidden="true">${I.grip}</span>` : t.done ? '' : `<button class="go" data-a="go" data-id="${t.id}" aria-label="${esc(t.title)} ${run ? '측정 화면 열기' : '측정 시작'}">${run ? I.live : I.play}</button>`}</li>`;
+}
+// 과목별 묶음. 머리글을 누르면 접히고, 순서 바꾸기 중에는 과목째로 옮긴다.
+function groupsHtml(st, k, f, spd, used, opt = {}) {
+  const fold = S.settings.fold || {}, hide = opt.hide, shown = [...C.groupsOn(st, k)].filter(([, l]) => !(hide && l.every(t => t.done)));
+  return shown.map(([id, l], i) => {
+    const left = l.filter(t => !t.done), shut = fold[id || '-'] && !opt.order, need = left.reduce((m, t) => m + C.remaining(t, spd.get(t.subjectId), used.get(t.id) || 0), 0), name = subj(id).name;
+    const head = `<i class="dot" style="${col(id)}"></i><span class="gn">${esc(name)}</span><span class="gc">${l.length - left.length}/${l.length}</span>`;
+    return `<div class="grp${left.length ? '' : ' all'}">${opt.order
+      ? `<div class="gh">${head}<span class="gm"><button data-a="gup" data-id="${id}" data-v="-1" aria-label="${esc(name)} 위로" ${i ? '' : 'disabled'}>${I.up}</button><button data-a="gup" data-id="${id}" data-v="1" aria-label="${esc(name)} 아래로" ${i < shown.length - 1 ? '' : 'disabled'}>${I.dn}</button></span></div>`
+      : `<button class="gh" data-a="fold" data-id="${id || '-'}" aria-expanded="${!shut}">${head}<span class="gt">${left.length ? C.dur(need) : '끝'}</span><span class="ch">${shut ? I.dn : I.up}</span></button>`}
+${shut ? '' : `<ul class="tasks">${l.filter(t => !(hide && t.done)).map(t => taskHtml(t, f, spd, used, opt)).join('')}</ul>`}</div>`;
+  }).join('');
+}
+function paceHtml(all) {
+  const u = C.usual(S, now()); if (!u || (u.sofar < 5 && all < 5)) return '';
+  if (u.sofar < 5) return `<p class="pace">평소의 나는 <b>아직 시작하기 전</b>이에요.</p>`;
+  const g = Math.round(all - u.sofar);
+  return `<p class="pace">${Math.abs(g) < 5 ? '이 시각 평소의 나와 <b>비슷해요.</b>' : `이 시각 평소의 나보다 <b>${C.dur(Math.abs(g))} ${g > 0 ? '앞서요.' : '적어요.'}</b>`} <span class="sub">최근 ${u.days}일은 이때까지 평균 ${C.dur(u.sofar)}</span></p>`;
+}
+function tenHtml(k) {
+  const c = C.cells(S, k, now()), h0 = S.settings.startHour, on = c.map((x, i) => x ? i : -1).filter(i => i >= 0);
+  if (!on.length) return '<p class="empty">아직 기록이 없어요. 측정을 시작하면 10분 단위로 칠해져요.</p>';
+  const r0 = Math.floor(on[0] / 6), r1 = Math.floor(on[on.length - 1] / 6); let s = '';
+  for (let r = r0; r <= r1; r++) { s += `<div class="h">${(h0 + r) % 24}</div>`; for (let i = 0; i < 6; i++) { const x = c[r * 6 + i]; s += `<div class="c">${x ? `<i style="${col(x.id)}" title="${esc(subj(x.id).name)}"></i>` : ''}</div>`; } }
+  return `<div class="ten" role="img" aria-label="10분 단위 공부 기록">${s}</div>`;
+}
+function tomorrowHtml(k) { // 오늘을 다 끝냈으면 내일로 이어 준다
+  const t = C.addDays(k, 1), st = preview(t), n = C.tasksOn(st, t).filter(x => !x.done).length, f = C.forecast(st, t, now());
+  return n ? `<button class="banner" data-a="next" data-v="${t}"><span>내일은 ${n}개, ${C.clockText(C.atMs(t, S.settings.begin, S.settings.startHour))}에 시작하면 ${C.clockText(f.end)}에 끝나요</span><span>보기</span></button>` : `<button class="banner" data-a="next" data-v="${t}"><span>내일 할 일은 아직 비어 있어요</span><span>계획하기</span></button>`;
+}
+function nagHtml(k) {
+  if (!storageOk && !backupOk) return '<button class="banner" data-a="nag"><span class="danger">저장 공간이 없어서 기록을 저장하지 못했어요</span><span>파일로 보관</span></button>';
+  // 기록이 이 폰에만 있으니 한 달에 한 번쯤 보관을 권한다
+  const s = S.settings, first = S.sessions.length ? C.dayKey(S.sessions[0].s, s.startHour) : k, from = [s.exported, s.nagged && C.addDays(s.nagged, -23)].filter(Boolean).sort().pop();
+  if (window.DEMO || C.diffDays(first, k) < 14 || (from && C.diffDays(from, k) < 30)) return '';
+  return `<button class="banner" data-a="nag"><span>${s.exported ? '기록을 보관한 지 한 달이 지났어요' : '기록이 이 기기에만 있어요'}</span><span>파일로 보관</span></button>`;
+}
+function viewToday() {
+  const k = today(), n = now(), f = C.forecast(S, k, n), list = C.daySessions(S, k, n), tasks = C.tasksOn(S, k), spd = C.speeds(S, n), used = C.spentMap(S, n), late = carry();
+  const open = tasks.filter(t => !t.done), done = tasks.filter(t => t.done).sort((a, b) => a.done - b.done), by = C.bySubject(list), all = C.sum(list);
+  const dd = S.ddays.filter(d => d.date >= k).sort((a, b) => a.date < b.date ? -1 : 1)[0], g = C.diffDays(k, dd ? dd.date : k);
+  return `<div class="top"><h1>${C.dateText(k)}${C.keyOf(new Date(n)) !== k ? ' 밤' : ''}</h1>${dd ? `<button class="link" data-a="tab" data-v="plan"><span>${esc(dd.name)}</span>${g ? 'D-' + g : 'D-day'}</button>` : ''}</div>
+<div class="cols"><div>${heroHtml(f, list, tasks)}
+${!open.length && tasks.length ? tomorrowHtml(k) : ''}
+${late.length ? `<button class="banner" data-a="carry"><span>전에 못 끝낸 일이 ${late.length}개 있어요</span><span>정리하기</span></button>` : ''}
+<section style="margin-top:14px">${tasks.length ? `<div class="sechead"><h2>할 일 <span class="cnt">${done.length}/${tasks.length}</span></h2><span class="row">${done.length > 2 && open.length ? `<button class="link" data-a="hide">${S.settings.hideDone ? '끝낸 일 보기' : '끝낸 일 숨기기'}</button>` : ''}${open.length > 1 ? `<button class="link" data-a="order">${ordering ? '순서 정하기 끝' : '순서 바꾸기'}</button>` : ''}</span></div>` : ''}
+<div id="open">${groupsHtml(S, k, f, spd, used, { order: ordering, hide: S.settings.hideDone && open.length })}</div>
+<div class="adds"><button class="btn" data-a="add">할 일 추가</button><button class="btn ghost" data-a="ai">AI 일정 넣기</button></div></section>
+${nagHtml(k) && `<section style="margin-top:14px">${nagHtml(k)}</section>`}
+<section><div class="sechead"><h2>과목만 골라 재기</h2><span class="sub">오늘 ${C.dur(all)}</span></div>${paceHtml(all)}
+<div class="subs">${S.subjects.map(s => { const v = by.get(s.id) || 0; return `<button data-a="gosub" data-id="${s.id}" class="${v ? '' : 'zero'}" aria-label="${esc(s.name)} 측정 시작"><i class="dot" style="${col(s.id)}"></i>${esc(s.name)}<span class="num">${hmin(v)}</span></button>`; }).join('')}</div></section></div>
+<aside class="side"><section style="margin-top:12px"><h2>오늘 10분 플래너</h2>${tenHtml(k)}</section></aside></div>`;
+}
+
+/* ================= 화면: 계획 ================= */
+let planKey = null;
+function viewPlan() {
+  const k0 = today(); if (!planKey || planKey < k0) planKey = k0;
+  const n = now(), base = C.addDays(k0, Math.floor(C.diffDays(k0, planKey) / 7) * 7); let w = '';
+  for (let i = 0; i < 7; i++) {
+    const k = C.addDays(base, i), st = preview(k), f = C.forecast(st, k, n), left = C.tasksOn(st, k).filter(t => !t.done).length;
+    w += `<button data-a="pday" data-v="${k}" aria-pressed="${k === planKey}" class="${k === k0 ? 'today' : ''}" aria-label="${C.dateText(k)}"><span>${C.DOW[C.dowOf(k)]}</span><span class="num">${+k.slice(8)}</span><small>${left ? f.over >= 1 ? '넘침' : left + '개' : ''}</small></button>`;
+  }
+  const st = preview(planKey), f = C.forecast(st, planKey, n), tasks = C.tasksOn(st, planKey), spd = C.speeds(S, n), used = C.spentMap(S, n);
+  const dd = [...S.ddays].sort((a, b) => a.date < b.date ? -1 : 1);
+  return `<div class="top"><h1>계획</h1><button class="link" data-a="ai">AI 일정 넣기</button></div>
+<div class="dnav" style="margin-top:0"><button data-a="pday" data-v="${C.addDays(base, -7) < k0 ? k0 : C.addDays(base, -7)}" aria-label="이전 주" ${base <= k0 ? 'disabled' : ''}>${I.l}</button><b>${+base.slice(5, 7)}월 ${+base.slice(8)}일부터 7일</b><button data-a="pday" data-v="${C.addDays(base, 7)}" aria-label="다음 주">${I.r}</button></div>
+<div class="week">${w}</div>
+<section style="margin-top:20px"><div class="sechead"><h2>${planKey === k0 ? '오늘' : C.dateText(planKey)}</h2><button class="link" data-a="add" data-v="${planKey}">할 일 추가</button></div>
+${f.blocks.length ? `<p class="sub">${f.blocks.map(b => `${C.hm(b.s)}~${C.hm(b.e)} ${esc(b.name)}`).join(', ')} 빼고 계산해요.</p>` : ''}${tasks.length ? `<p class="sub" style="margin-bottom:4px">${f.empty ? '다 끝냈어요.' : `${planKey === k0 ? '지금부터' : C.clockText(C.atMs(planKey, S.settings.begin, S.settings.startHour)) + '에'} 시작하면 <b style="color:var(--ink)">${C.clockText(f.end)}</b>에 끝나요.${f.over >= 1 ? ` 취침을 ${C.dur(f.over)} 넘겨요.` : ''}`}</p>${groupsHtml(st, planKey, f, spd, used)}` : '<p class="empty">이 날은 아직 비어 있어요.</p>'}</section>
+<section><div class="sechead"><h2>D-day</h2><button class="link" data-a="dday">추가</button></div>${dd.length ? dd.map(d => { const g = C.diffDays(k0, d.date); return `<button class="dday" data-a="dday" data-id="${d.id}"><span class="num">${g > 0 ? 'D-' + g : g ? 'D+' + -g : 'D-0'}</span><span class="grow"><b>${esc(d.name)}</b> <span class="sub">${C.dateText(d.date)}</span></span></button>`; }).join('') : '<p class="empty">시험 날짜를 넣어 두면 오늘 화면에 남은 날이 보여요.</p>'}</section>
+<section><div class="sechead"><h2>공부 못 하는 시간</h2><button class="link" data-a="fixed">추가</button></div>${S.fixed.some(x => !x.date || x.date >= k0) ? S.fixed.filter(x => !x.date || x.date >= k0).map(x => `<button class="item" data-a="fixed" data-id="${x.id}"><span class="grow"><b>${esc(x.name)}</b><br><span class="sub">${x.date ? C.dateText(x.date) : C.daysText(x.days)} ${x.start}~${x.end}</span></span></button>`).join('') : '<p class="empty">학원, 식사, 약속을 넣으면 그 시간은 빼고 끝나는 시각을 계산해요.</p>'}</section>
+<section><div class="sechead"><h2>반복 할 일</h2><button class="link" data-a="routine">추가</button></div>${S.routines.length ? S.routines.map(x => `<button class="item" data-a="routine" data-id="${x.id}"><i class="dot" style="${col(x.subjectId)}"></i><span class="grow"><b>${esc(x.title)}</b><br><span class="sub">${C.daysText(x.days)}${x.est ? ', ' + C.dur(x.est) : ''}</span></span></button>`).join('') : '<p class="empty">단어 외우기처럼 되풀이하는 일은 한 번만 넣으면 그날 아침에 저절로 들어와요.</p>'}</section>`;
+}
+
+/* ================= 화면: 기록 ================= */
+let rec = 'day', recKey = null, barSel = null;
+const nav = (label, unit, end) => `<div class="dnav"><button data-a="rnav" data-v="-${unit}" aria-label="이전">${I.l}</button><b>${label}</b><button data-a="rnav" data-v="${unit}" aria-label="다음" ${end ? 'disabled' : ''}>${I.r}</button></div>`;
+const totalHtml = (min, label) => { const h = Math.floor(Math.round(min) / 60), m = Math.round(min) % 60; return `<div class="total">${h ? `<span class="num">${h}</span><span>시간</span>` : ''}<span class="num">${m}</span><span>분</span><span class="sub" style="margin-left:auto;text-align:right;font-weight:500">${label}</span></div>`; };
+function legend(by) {
+  const all = [...by.values()].reduce((a, b) => a + b, 0), rows = [...by].sort((a, b) => b[1] - a[1]);
+  return rows.length ? `<table class="leg">${rows.map(([id, v]) => `<tr><td><span class="tag"><i class="dot" style="${col(id)}"></i>${esc(subj(id).name)}</span></td><td>${C.dur(v)}</td><td class="sub">${Math.round(v / all * 100)}%</td></tr>`).join('')}</table>` : '';
+}
+function recDay(k) {
+  const n = now(), list = C.daySessions(S, k, n), all = C.sum(list), tasks = C.tasksOn(S, k), dn = tasks.filter(t => t.done).length;
+  return `${nav(k === today() ? '오늘' : C.dateText(k), 1, k >= today())}${totalHtml(all, tasks.length ? `할 일 ${dn}/${tasks.length}개 완료` : '')}
+${tenHtml(k)}${legend(C.bySubject(list))}
+<section><div class="sechead"><h2>측정 기록</h2><button class="link" data-a="sess" data-day="${k}">직접 넣기</button></div>${list.filter(x => !x.live).map(x => { const t = task(x.taskId); return `<button class="item" data-a="sess" data-id="${x.id}"><i class="dot" style="${col(x.subjectId)}"></i><span class="grow">${esc(t ? t.title : subj(x.subjectId).name)}<br><span class="sub">${C.clockText(x.s)}~${C.clockText(x.e)}</span></span><b>${C.dur((x.e - x.s) / MIN)}</b></button>`; }).join('') || '<p class="empty">재는 걸 깜빡했다면 직접 넣을 수 있어요.</p>'}</section>
+${all ? '<div class="adds"><button class="btn ghost" data-a="card">하루 기록 이미지 만들기</button></div>' : ''}`;
+}
+function recWeek(k) {
+  const n = now(), mon = C.addDays(k, -((C.dowOf(k) + 6) % 7)), days = Array.from({ length: 7 }, (_, i) => C.addDays(mon, i)), data = days.map(d => C.bySubject(C.daySessions(S, d, n)));
+  const tot = data.map(m => [...m.values()].reduce((a, b) => a + b, 0)), all = tot.reduce((a, b) => a + b, 0), max = Math.max(60, ...tot), week = new Map();
+  data.forEach(m => m.forEach((v, id) => week.set(id, (week.get(id) || 0) + v)));
+  // 지난주는 같은 요일·같은 시각까지만 비교한다
+  const cur = mon === C.addDays(today(), -((C.dowOf(today()) + 6) % 7)), h = S.settings.startHour, a0 = C.dayStart(C.addDays(mon, -7), h), prev = C.sum(C.clip(C.live(S, n), a0, cur ? n - 7 * 864e5 : C.dayStart(mon, h)));
+  const wt = S.tasks.filter(t => t.date >= mon && t.date <= days[6] && t.date <= today());
+  const g = Math.round(all - prev), order = [...S.subjects, ...(S.gone || [])].map(s => s.id), sel = days.includes(barSel) ? barSel : null;
+  const spd = [...C.speeds(S, n)].filter(([id]) => S.subjects.some(s => s.id === id));
+  return `${nav(`${+mon.slice(5, 7)}월 ${+mon.slice(8)}일 ~ ${+days[6].slice(5, 7)}월 ${+days[6].slice(8)}일`, 7, days[6] >= today())}${totalHtml(all, [prev >= 10 ? `지난주 ${cur ? '이맘때' : ''}보다 ${C.dur(Math.abs(g))} ${g >= 0 ? '많아요' : '적어요'}` : '', wt.length ? `할 일 ${wt.length}개 중 ${wt.filter(t => t.done).length}개 끝냄` : ''].filter(Boolean).join('<br>'))}
+${all < 1 ? '<p class="empty">이 주에는 아직 기록이 없어요. 할 일 옆 재생 버튼을 누르면 여기에 요일별로 쌓여요.</p>' : ''}<div class="bars" ${all < 1 ? 'hidden' : ''}>${data.map((m, i) => `<button data-a="bar" data-v="${days[i]}" aria-pressed="${days[i] === sel}" aria-label="${C.dateText(days[i])} ${C.dur(tot[i])}">${tot[i] >= 1 ? `<span>${hmin(tot[i])}</span>` : ''}<span class="st">${[...m].sort((a, b) => order.indexOf(b[0]) - order.indexOf(a[0])).map(([id, v]) => `<i style="${col(id)};height:${(v / max * 150).toFixed(1)}px"></i>`).join('')}</span></button>`).join('')}</div>
+<div class="bdays" ${all < 1 ? 'hidden' : ''}>${days.map(d => d === today() ? `<b>${C.DOW[C.dowOf(d)]}</b>` : `<span>${C.DOW[C.dowOf(d)]}</span>`).join('')}</div>
+${sel ? `<div class="sechead" style="margin-top:14px"><h2>${C.dateText(sel)}</h2><button class="link" data-a="recday" data-v="${sel}">자세히</button></div>${legend(data[days.indexOf(sel)]) || '<p class="empty">기록이 없어요.</p>'}` : legend(week)}
+<section><h2>예상한 시간과 실제</h2><p class="note" style="margin-top:4px">가운데 선이 예상대로 끝낸 것. 오른쪽으로 길수록 예상보다 오래 걸려요.</p>
+${spd.length ? spd.map(([id, v]) => { const p = Math.min(100, v.raw * 40), l = Math.min(p, 40), w = Math.abs(p - 40); return `<div class="ratio"><span class="tag">${esc(subj(id).name)}</span><span class="tr" style="${col(id)}"><i style="left:${l}%;width:${Math.max(w, 1)}%"></i></span><b>${v.raw.toFixed(2)}배</b></div>`; }).join('') + `<p class="note">완료한 일이 3개를 넘은 과목부터 이 배율로 끝나는 시각을 고쳐 계산해요.</p>` : '<p class="empty">예상 시간을 넣고 재면서 끝낸 일이 쌓이면 과목별 배율이 나와요.</p>'}</section>
+${all >= 10 ? '<div class="adds"><button class="btn ghost" data-a="review">AI에게 돌아보기 부탁하기</button></div>' : ''}`;
+}
+function recMonth(k) {
+  const n = now(), dark = getComputedStyle(document.documentElement).colorScheme === 'dark', step = dark ? [14, 30, 76, 100] : [16, 34, 56, 100], hot = dark ? 50 : 72, y = +k.slice(0, 4), m = +k.slice(5, 7), first = `${k.slice(0, 7)}-01`, last = new Date(y, m, 0).getDate(); let s = [...'월화수목금토일'].map(x => `<span>${x}</span>`).join(''), all = 0, cnt = 0; const by = new Map();
+  const days = Array.from({ length: last }, (_, i) => { const d = C.addDays(first, i), l = C.daySessions(S, d, n), t = C.sum(l); C.bySubject(l).forEach((v, id) => by.set(id, (by.get(id) || 0) + v)); all += t; if (t >= 1) cnt++; return [d, t]; }), max = Math.max(240, ...days.map(x => x[1]));
+  s += '<span></span>'.repeat((C.dowOf(first) + 6) % 7);
+  s += days.map(([d, t]) => { const p = t >= 1 ? step[Math.min(3, Math.floor(t / max * 4))] : 0; return `<button data-a="recday" data-v="${d}" class="${p > hot ? 'hi' : ''} ${d === today() ? 'today' : ''} ${d > today() ? 'off' : ''}" style="--p:${p.toFixed(0)}%" ${d > today() ? 'disabled' : ''} aria-label="${C.dateText(d)} ${C.dur(t)}">${+d.slice(8)}<span class="num">${t >= 1 ? hmin(t) : '&nbsp;'}</span></button>`; }).join('');
+  return `${nav(`${y}년 ${m}월`, 'm', k.slice(0, 7) >= today().slice(0, 7))}${totalHtml(all, cnt ? `${cnt}일 공부<br>하루 평균 ${C.dur(all / cnt)}` : '')}<div class="cal">${s}</div>${legend(by)}`;
+}
+/* ---------- 모의고사 ---------- */
+let mockSub = null;
+const md = k => `${+k.slice(5, 7)}/${+k.slice(8)}`;
+const mval = (metric, name, v) => metric === 'raw' && C.fullOf(name) === 50 ? `${v}<small>/50</small>` : metric === 'grade' ? `${v}<small>등급</small>` : `${v}`;
+// 가장 많이 적은 점수 종류를 먼저 보여 준다(같으면 백분위, 등급, 원점수 순)
+function mockMetric() {
+  if (S.settings.metric) return S.settings.metric;
+  const n = { pct: 0, grade: 0, raw: 0, std: 0 };
+  C.mocksBy(S).slice(-6).forEach(m => Object.values(m.scores).forEach(v => { for (const k in n) if (v[k] != null) n[k]++; }));
+  return Object.entries(n).sort((a, b) => b[1] - a[1])[0][0];
+}
+function spark(list, metric, id) {
+  const kd = list.length && list[list.length - 1].kind, l = list.filter(x => x.kind === kd).slice(-8); if (l.length < 2) return '<span class="spark"></span>';
+  const vs = l.map(x => metric === 'grade' ? -x.v : x.v), lo = Math.min(...vs), hi = Math.max(...vs), x = i => 4 + i * 64 / (l.length - 1), y = v => hi === lo ? 14 : 23 - (v - lo) / (hi - lo) * 18;
+  return `<svg class="spark" viewBox="0 0 72 28" aria-hidden="true" style="${col(id)}"><polyline points="${vs.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ')}"/><circle cx="${x(l.length - 1)}" cy="${y(vs[vs.length - 1]).toFixed(1)}" r="3.5"/></svg>`;
+}
+const gainHtml = g => g == null ? '<span class="gain"></span>' : Math.abs(g) < .05 ? '<span class="gain">그대로</span>' : `<span class="gain ${g > 0 ? 'up' : 'down'}">${g > 0 ? '▲' : '▼'} ${+Math.abs(g).toFixed(1)}</span>`;
+const goalCut = (metric, name, g) => !g ? null : metric === 'grade' ? g : metric === 'pct' && !C.ABS[name] ? C.PCT[g] : metric === 'raw' ? C.absCut(name, g) : null;
+function scoreChart(list, metric, id, study) {
+  const name = subj(id).name, l = list.slice(-12), st = study.slice(-12), W = Math.min(600, Math.max(260, ($('#app').clientWidth || 412) - 40)), L = 40, R = 12, T = 22, H = 172;
+  const hasSt = st.some(v => v != null), full = metric === 'raw' ? C.fullOf(name) : 100, up = C.betterUp(metric), vs = l.map(x => x.v), cut = goalCut(metric, name, S.goals[id]);
+  let lo, hi;
+  if (metric === 'grade') { lo = 1; hi = Math.min(9, Math.max(4, Math.max(...vs) + 1, cut || 0)); }
+  else {
+    const all = cut != null ? [...vs, cut] : vs, span = full === 50 ? 12 : 24; lo = Math.min(...all); hi = Math.max(...all);
+    const pad = Math.max(3, (span - (hi - lo)) / 2); lo -= pad; hi += pad;
+    if (metric !== 'std') { if (hi > full) { lo -= hi - full; hi = full; } if (lo < 0) lo = 0; }
+    lo = Math.floor(lo); hi = Math.ceil(hi);
+  }
+  const x = i => l.length === 1 ? (L + W - R) / 2 : L + 16 + i * (W - L - R - 32) / (l.length - 1), y = v => { const p = (v - lo) / (hi - lo); return up ? T + H - 28 - p * (H - 42) : T + 6 + p * (H - 42); };
+  // 가로선: 등급 경계를 알 수 있으면 등급으로, 아니면 점수 눈금으로
+  let lines = [];
+  if (metric === 'grade') for (let g = lo; g <= hi; g++) lines.push([g, g + '등급']);
+  else {
+    if (metric === 'pct' && !C.ABS[name]) for (let g = 1; g <= 8; g++) lines.push([C.PCT[g], g + '등급']);
+    if (metric === 'raw' && C.ABS[name]) for (let g = 1; g <= 8; g++) lines.push([C.absCut(name, g), g + '등급']);
+    lines = lines.filter(z => z[0] >= lo && z[0] <= hi);
+    if (!lines.length) { const s = hi - lo > 45 ? 20 : hi - lo > 14 ? 10 : 5; for (let v = Math.ceil(lo / s) * s; v <= hi; v += s) lines.push([v, v]); }
+  }
+  const few = l.length <= 7, best = vs.indexOf(up ? Math.max(...vs) : Math.min(...vs)), last = l.length - 1, BH = 46, B0 = T + H + 32, bm = Math.max(30, ...st.filter(v => v != null)), tot = T + H + (hasSt ? 32 + BH + 4 : 4), cw = (W - L - R) / l.length, bw = Math.min(24, cw * .5), ev = Math.ceil(l.length / 7);
+  const f1 = v => v.toFixed(1), show = i => !((last - i) % ev);
+  return `<svg class="chart" viewBox="0 0 ${W} ${tot}" style="${col(id)}" role="img" aria-label="${esc(name)} ${C.METRIC[metric]} 추이: ${l.map(p => md(p.date) + ' ' + p.v).join(', ')}">
+${lines.map(([v, t]) => `<line class="gl" x1="${L}" x2="${W - R}" y1="${f1(y(v))}" y2="${f1(y(v))}"/><text class="ax" x="${L - 6}" y="${f1(y(v) + 4)}" text-anchor="end">${t}</text>`).join('')}
+${cut != null ? `<line class="goal" x1="${L}" x2="${W - R}" y1="${f1(y(cut))}" y2="${f1(y(cut))}"/>` : ''}
+${['nat', 'own'].map(kd => { const z = l.map((p, i) => [p, i]).filter(([p]) => (p.kind === 'own') === (kd === 'own')); return z.length > 1 ? `<polyline class="ln ${kd}" points="${z.map(([p, i]) => `${f1(x(i))},${f1(y(p.v))}`).join(' ')}"/>` : ''; }).join('')}
+${l.map((p, i) => `<g data-a="mock" data-id="${p.id}"><rect x="${f1(x(i) - Math.max(18, cw / 2))}" y="${T - 14}" width="${f1(Math.max(36, cw))}" height="${H}" fill="transparent"/><circle cx="${f1(x(i))}" cy="${f1(y(p.v))}" r="5" class="${p.kind === 'own' ? 'own' : ''}"/>${few || i === last || i === best ? `<text class="vl${i === last ? ' last' : ''}" x="${f1(x(i))}" y="${f1(y(p.v) - 11)}" text-anchor="middle">${p.v}</text>` : ''}${show(i) ? `<text class="ax" x="${f1(x(i))}" y="${T + H}" text-anchor="middle">${md(p.date)}</text>` : ''}</g>`).join('')}
+${hasSt ? `<text class="ax" x="${L}" y="${B0 - 8}">그 시험 전까지, 하루 평균 공부한 시간</text>${st.map((v, i) => v == null ? '' : `<rect class="br" x="${f1(x(i) - bw / 2)}" y="${f1(B0 + 16 + (BH - 16) * (1 - v / bm))}" width="${f1(bw)}" height="${f1(Math.max(1, (BH - 16) * v / bm))}" rx="2"/>${show(i) ? `<text class="ax" x="${f1(x(i))}" y="${f1(B0 + 12 + (BH - 16) * (1 - v / bm))}" text-anchor="middle">${hmin(v)}</text>` : ''}`).join('')}<line class="base" x1="${L}" x2="${W - R}" y1="${B0 + BH}" y2="${B0 + BH}"/>` : ''}</svg>`;
+}
+function recMock() {
+  const all = C.mocksBy(S), btns = `<div class="adds"><button class="btn" data-a="mock">성적 넣기</button><button class="btn ghost" data-a="mockai">성적표 사진으로</button></div>`;
+  if (!all.length) return `<p class="empty" style="padding-top:28px"><b>모의고사 점수가 어떻게 바뀌는지 보여 줘요</b>학평, 모평, 학원 실모까지 넣어 두면 과목별 추이와 자주 틀리는 이유, 시험 사이에 실제로 공부한 시간을 같이 볼 수 있어요.</p>${btns}`;
+  const metric = mockMetric(), rows = [...S.subjects, ...(S.gone || [])].filter(s => all.some(m => m.scores[s.id])).map(s => ({ s, list: C.series(S, s.id, metric) }));
+  if (!rows.some(r => r.s.id === mockSub)) mockSub = (rows.find(r => r.list.length) || rows[0]).s.id;
+  const { s, list } = rows.find(r => r.s.id === mockSub), tr = C.trend(list, metric), w = C.whys(S, s.id, 3), goal = S.goals[s.id], v = list.length ? list[list.length - 1].v : null, u = metric === 'grade' ? '등급' : metric === 'pct' ? '' : '점';
+  let say = '';
+  if (tr) {
+    const g = +Math.abs(tr.gain).toFixed(1), how = g ? `${g}${u} ${tr.gain > 0 ? '올랐어요' : '내렸어요'}` : '그대로예요';
+    say = tr.n === 3 ? `최근 3번 평균은 ${+tr.cur.toFixed(1)}${u}, 그 앞보다 <b>${how}.</b>` : `지난번보다 <b>${how}.</b> 한 번의 변화는 시험 난이도 때문일 수 있어요.`;
+  } else if (list.length === 1) say = '한 번 더 넣으면 변화가 보여요.';
+  else if (list.length) say = '같은 종류의 시험이 두 번은 있어야 견줄 수 있어요.';
+  let gap = ''; const c = goalCut(metric, s.name, goal);
+  if (goal && v != null) {
+    if (metric === 'grade') gap = v <= goal ? '목표 등급에 닿았어요.' : `목표까지 <b>${v - goal}등급</b> 남았어요.`;
+    else if (c != null) gap = v >= c ? `목표 ${goal}등급 선을 넘었어요.` : `목표 ${goal}등급(${metric === 'pct' ? '백분위 ' + c + '쯤' : c + '점'})까지 <b>${+(c - v).toFixed(1)}</b> 남았어요.`;
+    else gap = '목표까지 남은 거리는 백분위나 등급에서 볼 수 있어요.';
+  }
+  return `<div class="seg thin">${Object.entries(C.METRIC).map(([k, l]) => `<button data-a="metric" data-v="${k}" aria-pressed="${k === metric}">${l}</button>`).join('')}</div>
+<div class="mrows">${rows.map(r => { const p = r.list[r.list.length - 1], same = p ? r.list.filter(x => x.kind === p.kind) : [], q = same[same.length - 2]; return `<button data-a="msub" data-id="${r.s.id}" aria-pressed="${r.s.id === mockSub}"><i class="dot" style="${col(r.s.id)}"></i><span class="gn">${esc(r.s.name)}</span>${spark(r.list, metric, r.s.id)}<span class="mv">${p ? `<b class="num">${mval(metric, r.s.name, p.v)}</b>${gainHtml(q ? (p.v - q.v) * (C.betterUp(metric) ? 1 : -1) : null)}` : `<span class="sub">${C.METRIC[metric]} 없음</span>`}</span></button>`; }).join('')}</div>
+<section style="margin-top:20px"><div class="sechead"><h2>${esc(s.name)} ${C.METRIC[metric]}</h2><label class="goalsel">목표<select data-goal="${s.id}" aria-label="${esc(s.name)} 목표 등급"><option value="">없음</option>${[1, 2, 3, 4, 5, 6].map(g => `<option value="${g}" ${goal === g ? 'selected' : ''}>${g}등급</option>`).join('')}</select></label></div>
+${list.length ? `<p>${say}${gap ? ' ' + gap : ''}</p>${scoreChart(list, metric, s.id, C.studyBefore(S, s.id, list, now()))}${new Set(list.map(x => x.kind)).size > 1 ? '<p class="note" style="margin-top:4px">찬 점은 학평·모평, 빈 점은 학원·사설 시험이에요. 난이도가 달라서 같은 종류끼리만 견줘요.</p>' : ''}` : `<p class="empty">${C.METRIC[metric]}를 적은 시험이 없어요. 위에서 다른 점수를 골라 보세요.</p>`}
+${w.all ? `<h3 class="wh">최근 시험에서 틀린 이유</h3>${w.list.map(([k, n]) => `<div class="whyrow"><span>${k}</span><span class="tr"><i style="${col(s.id)};width:${n / w.list[0][1] * 100}%"></i></span><b>${n}개</b></div>`).join('')}${w.all >= 4 && w.list[0][1] / w.all >= .4 ? `<p class="note">틀린 ${w.all}개 중 ${w.list[0][1]}개가 '${w.list[0][0]}'이에요. 여기부터 줄여 보세요.</p>` : ''}` : `<p class="note">아래에서 시험을 눌러 틀린 이유를 적어 두면, 무엇 때문에 점수가 깎이는지 모아서 보여 줘요.</p>`}</section>
+${btns}<div class="adds" style="margin-top:8px"><button class="btn ghost" data-a="mockask">AI에게 성적 분석 부탁하기</button></div>
+<section><h2>본 시험 ${all.length}개</h2>${[...all].reverse().map(m => `<button class="item" data-a="mock" data-id="${m.id}"><span class="grow"><b>${esc(m.name)}</b> <span class="sub">${m.date.slice(0, 4) !== today().slice(0, 4) ? m.date.slice(0, 4) + '년 ' : ''}${C.dateText(m.date)}</span><br><span class="sub">${Object.entries(m.scores).map(([id, z]) => esc(subj(id).name) + ' ' + (z.raw != null ? z.raw + (z.grade != null ? `(${z.grade}등급)` : '점') : z.grade != null ? z.grade + '등급' : z.pct != null ? '백분위 ' + z.pct : '표준 ' + z.std)).join(', ')}</span></span></button>`).join('')}</section>`;
+}
+/* 성적 입력 */
+const mockSubs = sc => [...S.subjects, ...(S.gone || []).filter(s => sc && sc[s.id])];
+function mockSheet(m, pre) {
+  draft = { kind: 'mock', id: m && m.id, date: m ? m.date : today(), name: m ? m.name : (pre && pre.name) || '', type: m ? m.kind : (pre && pre.type) || 'nat', open: null, only: null, sc: {} };
+  for (const s of mockSubs(m && m.scores)) draft.sc[s.id] = m && m.scores[s.id] ? JSON.parse(JSON.stringify(m.scores[s.id])) : {};
+  if (pre && pre.subjectId) { draft.sc[pre.subjectId].min = pre.min; draft.only = pre.subjectId; }
+  if (m && Object.keys(m.scores).length === 1) draft.only = Object.keys(m.scores)[0];
+  drawMock();
+}
+function drawMock() {
+  const d = draft, top = $('#sheet').open ? $('#sheet').scrollTop : 0, subs = mockSubs(d.sc).filter(s => !d.only || s.id === d.only);
+  const cell = (s, f, lab, max, off) => off ? '<span class="na">-</span>' : `<input type="number" inputmode="decimal" min="0" max="${max}" step="${f === 'raw' ? '.5' : '1'}" data-mk="${f}" data-id="${s.id}" value="${d.sc[s.id][f] ?? ''}" aria-label="${esc(s.name)} ${lab}">`;
+  sheet(d.id ? '성적 고치기' : '모의고사 성적 넣기', `<div class="two" style="grid-template-columns:1.2fr 1fr"><label class="f" style="margin-top:0"><span>시험 이름</span><input type="text" id="mn" maxlength="30" value="${esc(d.name)}" placeholder="${+d.date.slice(5, 7)}월 학평" autocomplete="off"></label><label class="f" style="margin-top:0"><span>본 날</span><input type="date" id="mdate" max="${today()}" value="${d.date}"></label></div>
+<div class="f" style="margin-top:12px">${chips('type', [['nat', '학평·모평'], ['own', '학원·사설']], d.type)}</div>
+<div class="mgrid head" aria-hidden="true"><span></span><span>원점수</span><span>표준</span><span>백분위</span><span>등급</span></div>
+${subs.map(s => { const a = !!C.ABS[s.name], v = d.sc[s.id], w = C.whyText(v), op = d.open === s.id; return `<div class="mgrid"><button class="ms" data-a="mwhy" data-id="${s.id}" aria-expanded="${op}" aria-label="${esc(s.name)} 틀린 이유 적기"><i class="dot" style="${col(s.id)}"></i><span>${esc(s.name)}</span></button>${cell(s, 'raw', '원점수', 100)}${cell(s, 'std', '표준점수', 200, a)}${cell(s, 'pct', '백분위', 100, a)}${cell(s, 'grade', '등급', 9)}</div>${op ? `<div class="mwhy"><p class="lbl">틀린 이유 (누를 때마다 1개씩)</p><div class="chips">${C.WHY.map(x => `<button class="chip" type="button" data-a="mcount" data-id="${s.id}" data-v="${x}" aria-pressed="${!!(v.why && v.why[x])}">${x}${v.why && v.why[x] ? ` <b>${v.why[x]}</b>` : ''}</button>`).join('')}${w ? `<button class="link" type="button" data-a="mclear" data-id="${s.id}">지우기</button>` : ''}</div><label class="f" style="margin-top:12px"><span>약했던 단원이나 유형</span><input type="text" maxlength="60" data-mk="weak" data-id="${s.id}" value="${esc(v.weak || '')}" placeholder="예) 독서 경제 지문"></label></div>` : `<button class="mw" data-a="mwhy" data-id="${s.id}" ${['raw', 'std', 'pct', 'grade'].some(k => v[k] != null) || w || v.weak ? '' : 'hidden'}>${esc([w, v.weak].filter(Boolean).join(', ')) || '틀린 이유 적기'}</button>`}`; }).join('')}
+${d.only ? '<button class="link" data-a="mall" style="padding:0;margin-top:8px">다른 과목도 넣기</button>' : ''}
+<p class="note">아는 칸만 채워도 돼요. 영어와 한국사는 원점수를 넣으면 등급이 저절로 정해져요.</p>`, `${d.id ? '<button class="btn ghost" data-a="mdel">삭제</button>' : ''}<button class="btn" data-a="msave">저장</button>`);
+  $('#sheet').scrollTop = top;
+}
+// 방금 넣은 점수가 안 보이는 종류를 보고 있었다면, 보이는 종류로 바꾼다
+const showMetric = list => { const m = mockMetric(); if (!list.some(v => v[m] != null)) { S.settings.metric = ['raw', 'pct', 'grade', 'std'].find(k => list.some(v => v[k] != null)); save(); } };
+const mkeep = () => { draft.name = val('mn'); if (val('mdate')) draft.date = val('mdate'); };
+function saveMock() {
+  mkeep(); const d = draft, out = {};
+  for (const id in d.sc) {
+    const v = d.sc[id], name = subj(id).name, r = {};
+    for (const [f, lab, lo, hi] of [['raw', '원점수', 0, C.fullOf(name)], ['std', '표준점수', 0, 200], ['pct', '백분위', 0, 100], ['grade', '등급', 1, 9]]) {
+      if (v[f] == null || v[f] === '') continue; const x = +v[f];
+      if (!(x >= lo && x <= hi) || (f !== 'raw' && x % 1)) return toast(`${name} ${lab} 칸은 ${lo}에서 ${hi} 사이로 적어 주세요.`); r[f] = x;
+    }
+    if (C.ABS[name] && r.raw != null) r.grade = C.absGrade(name, r.raw);
+    if (!Object.keys(r).length) { if (C.whyText(v) || v.weak) return toast(`${name} 점수도 하나는 적어 주세요.`); continue; }
+    if (C.whyText(v)) r.why = v.why; if (v.weak && v.weak.trim()) r.weak = v.weak.trim(); if (v.min) r.min = v.min; out[id] = r;
+  }
+  if (!Object.keys(out).length) return toast('점수를 한 과목이라도 적어 주세요.');
+  if (d.date > today()) return toast('아직 오지 않은 날짜예요.');
+  const m = { date: d.date, name: d.name || `${+d.date.slice(5, 7)}월 ${d.type === 'own' ? '실모' : '학평'}`, kind: d.type, scores: out }, ids = Object.keys(out);
+  commit(() => { const o = d.id && S.mocks.find(x => x.id === d.id); if (o) Object.assign(o, m); else S.mocks.push({ id: C.uid(), at: now(), ...m }); });
+  if (!ids.includes(mockSub)) mockSub = ids[0]; showMetric(Object.values(out)); rec = 'mock'; closeSheet(); if (tab !== 'rec') goTab('rec'); else render(); toast('성적을 저장했어요.');
+}
+function mockAiSheet() {
+  draft = { kind: 'mockai' };
+  sheet('성적표 사진으로 넣기', `<ol class="how" style="margin-top:0"><li>아래 <b>부탁할 글 복사하기</b>를 눌러요.</li><li>ChatGPT나 Claude에 <b>성적표 사진과 함께</b> 붙여넣어요.</li><li>받은 답을 <b>답 붙여넣기</b>에 넣으면 과목별로 들어가요.</li></ol><p class="note">사진을 보내기 전에 이름, 학교, 수험번호는 가리세요. AI가 숫자를 잘못 읽을 수 있으니 넣기 전에 성적표와 한 번 맞춰 보세요.</p><details><summary>부탁할 글 미리 보기</summary><div class="prompt" style="margin-top:0">${esc(C.SHEET_PROMPT)}</div></details>`, '<button class="btn ghost" data-a="topaste">답 붙여넣기</button><button class="btn" data-a="mockcopy">부탁할 글 복사하기</button>');
+}
+function viewRec() {
+  if (!recKey) recKey = today();
+  return `<div class="top"><h1>기록</h1></div><div class="seg">${[['day', '하루'], ['week', '한 주'], ['month', '한 달'], ['mock', '모의고사']].map(([v, l]) => `<button data-a="rec" data-v="${v}" aria-pressed="${rec === v}">${l}</button>`).join('')}</div>${rec === 'day' ? recDay(recKey) : rec === 'week' ? recWeek(recKey) : rec === 'mock' ? recMock() : recMonth(recKey)}`;
+}
+
+/* ================= 화면: 설정 ================= */
+let installEvt = null, newSw = null;
+const standalone = () => matchMedia('(display-mode:standalone)').matches;
+function viewSet() {
+  const s = S.settings, sw = (k, l, d) => `<label class="set"><span>${l}${d ? `<small>${d}</small>` : ''}</span><input type="checkbox" class="sw" data-set="${k}" ${s[k] ? 'checked' : ''}></label>`;
+  return `<div class="top"><h1>설정</h1></div>
+${newSw ? '<button class="banner" data-a="update"><span>새 버전이 준비됐어요</span><span>지금 바꾸기</span></button>' : ''}
+${standalone() || window.DEMO ? '' : `<button class="banner" data-a="install"><span>휴대폰에 앱으로 설치하기</span><span>${installEvt ? '설치' : '방법 보기'}</span></button>`}
+<section><h2>하루</h2>
+<label class="set"><span>취침 시각<small>이 시각을 넘기면 계획을 줄이라고 알려요</small></span><input type="time" data-set="bed" value="${s.bed}"></label>
+<label class="set"><span>공부 시작 시각<small>내일 이후의 끝나는 시각을 계산할 때 써요</small></span><input type="time" data-set="begin" value="${s.begin}"></label>
+<label class="set"><span>하루가 바뀌는 시각<small>이보다 이른 새벽 공부는 전날 기록이에요</small></span><select data-set="startHour">${[0, 1, 2, 3, 4, 5, 6].map(h => `<option value="${h}" ${h === s.startHour ? 'selected' : ''}>${h ? '새벽 ' + h + '시' : '자정'}</option>`).join('')}</select></label>
+<label class="set"><span>쉬는 시간<small>끝나는 시각에 미리 넣어 둬요</small></span><select data-set="br">${[['0-0', '계산 안 함'], ['25-5', '25분마다 5분'], ['50-10', '50분마다 10분'], ['60-10', '60분마다 10분'], ['80-10', '80분마다 10분'], ['90-15', '90분마다 15분']].map(([v, l]) => `<option value="${v}" ${v === (s.rest ? s.work + '-' + s.rest : '0-0') ? 'selected' : ''}>${l}</option>`).join('')}</select></label></section>
+<section><div class="sechead"><h2>과목</h2><button class="link" data-a="subject">추가</button></div>${S.subjects.map(x => `<button class="item" data-a="subject" data-id="${x.id}"><i class="dot" style="${col(x.id)}"></i><span class="grow">${esc(x.name)}</span></button>`).join('')}</section>
+<section><h2>측정</h2>
+<label class="set"><span>뽀모도로<small>집중과 휴식 길이</small></span><select data-set="pomo">${[['25-5', '25분, 5분'], ['40-10', '40분, 10분'], ['50-10', '50분, 10분'], ['80-10', '80분, 10분']].map(([v, l]) => `<option value="${v}" ${v === s.pomo.join('-') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+${sw('sound', '소리')}${sw('vibrate', '진동')}${sw('notify', '측정 중 알림', '알림창에서 바로 멈추고 이어서 할 수 있어요')}
+<label class="set"><span>화면 색</span><select data-set="theme">${[['auto', '휴대폰 설정대로'], ['light', '밝게'], ['dark', '어둡게']].map(([v, l]) => `<option value="${v}" ${v === s.theme ? 'selected' : ''}>${l}</option>`).join('')}</select></label></section>
+<section><h2>내 기록 보관</h2><p class="note" style="margin-top:4px">기록은 이 기기에만 저장돼요. 브라우저 데이터를 지우거나 폰을 바꾸면 사라지니 가끔 파일로 내보내 두세요.${s.exported ? ` 마지막으로 내보낸 날은 ${C.dateText(s.exported)}이에요.` : ''}</p>
+<div class="adds"><button class="btn ghost" data-a="export">파일로 내보내기</button><button class="btn ghost" data-a="import">파일 불러오기</button></div>
+<button class="set" data-a="wipe" style="margin-top:10px"><span class="danger">기록 모두 지우기</span></button></section>
+<p class="note" style="margin-top:28px">몇시끝 ${VERSION}</p>`;
+}
+
+/* ================= 그리기 ================= */
+const NAV = { // 고른 메뉴는 속을 채워 그린다
+  today: '<rect x="3.5" y="3.5" width="17" height="17" rx="4.5" class="f"/><path d="M8 12.2l2.9 2.9L16.2 9.4" class="k"/>',
+  plan: '<rect x="3.5" y="5" width="17" height="15.5" rx="3.5" class="f"/><path d="M8 2.8v4M16 2.8v4"/><path d="M4 10.4h16" class="k"/><path d="M8 14.2h.01M12 14.2h.01M16 14.2h.01M8 17.2h.01M12 17.2h.01" class="k d"/>',
+  rec: '<rect x="3.6" y="12.5" width="4.2" height="8" rx="1.4" class="f"/><rect x="9.9" y="3.5" width="4.2" height="17" rx="1.4" class="f"/><rect x="16.2" y="8.5" width="4.2" height="12" rx="1.4" class="f"/>',
+  set: '<path class="f" d="M10.09 4.54L10.37 1.93L13.63 1.93L13.91 4.54L15.93 5.38L17.97 3.73L20.27 6.03L18.62 8.07L19.46 10.09L22.07 10.37L22.07 13.63L19.46 13.91L18.62 15.93L20.27 17.97L17.97 20.27L15.93 18.62L13.91 19.46L13.63 22.07L10.37 22.07L10.09 19.46L8.07 18.62L6.03 20.27L3.73 17.97L5.38 15.93L4.54 13.91L1.93 13.63L1.93 10.37L4.54 10.09L5.38 8.07L3.73 6.03L6.03 3.73L8.07 5.38z"/><circle cx="12" cy="12" r="3.1" class="k h"/>'
+};
+const TABS = [['today', '오늘'], ['plan', '계획'], ['rec', '기록'], ['set', '설정']];
+let lastHtml = '';
+function render(force) {
+  ensureRoutines();
+  const html = { today: viewToday, plan: viewPlan, rec: viewRec, set: viewSet }[tab]();
+  if (html !== lastHtml || force) {
+    const v = $('#view'), f = document.activeElement, key = f && v.contains(f) && f.dataset.a ? [f.dataset.a, f.dataset.id, f.dataset.v] : null;
+    v.innerHTML = html; v.className = tab === 'today' ? '' : 'narrow'; lastHtml = html;
+    if (key) { const g = $$('[data-a]', v).find(x => x.dataset.a === key[0] && x.dataset.id === key[1] && x.dataset.v === key[2]); if (g) g.focus({ preventScroll: true }); }
+  }
+  $('#nav').innerHTML = TABS.map(([v, l]) => `<button data-a="tab" data-v="${v}" ${tab === v ? 'aria-current="page"' : ''}><svg viewBox="0 0 24 24" aria-hidden="true">${NAV[v]}</svg>${l}</button>`).join('');
+  dock(); if ($('#focus').open) drawFocus();
+}
+function dock() {
+  const a = S.active, d = $('#dock'); d.hidden = !a; $('#app').classList.toggle('docked', !!a); if (!a) return;
+  const t = task(a.taskId);
+  d.innerHTML = `<button class="open" data-a="focus" aria-label="측정 화면 열기"><i class="dot" style="${col(a.subjectId)}"></i><span class="t">${esc(t ? t.title : subj(a.subjectId).name)}</span><span class="num" data-live></span></button><button class="ic" data-a="${a.runFrom ? 'pause' : 'resume'}" aria-label="${a.runFrom ? '일시정지' : '이어서'}">${a.runFrom ? I.pause : I.p}</button>`;
+  tick();
+}
+function goTab(v) {
+  if (v === 'today' && tab !== v && history.state && history.state.pushed && !window.DEMO) { ordering = false; tab = 'today'; render(); scrollTo(0, 0); history.back(); return; }
+  if (v !== tab) { ordering = false; const from = tab; tab = v; if (v === 'rec') recKey = today(); try { if (from === 'today') history.pushState({ tab: v, pushed: true }, ''); else if (!history.state || !history.state.pushed) history.pushState({ tab: v, pushed: true }, ''); else history.replaceState({ tab: v, pushed: true }, ''); } catch (e) {} }
+  render(); scrollTo(0, 0);
+}
+addEventListener('popstate', () => { if (tab !== 'today') { tab = 'today'; render(); scrollTo(0, 0); } });
+
+/* ---------- 측정 화면 ---------- */
+let calm = false;
+function openFocus() { const d = $('#focus'); calm = false; if (!d.open) { if ($('#sheet').open) $('#sheet').close(); d.showModal(); } drawFocus(); wake(); }
+function closeFocus() { const d = $('#focus'); if (d.open) d.close(); }
+function drawFocus() {
+  const a = S.active; if (!a) return closeFocus();
+  const t = task(a.taskId), m = a.mode, rest = !!a.restFrom;
+  $('#focus').innerHTML = `<div class="fz${calm ? ' calm" data-a="calm' : ''}"><div class="bar"><button class="ic" data-a="fclose" aria-label="접기">${I.down}</button>${t && /^https?:/i.test(t.link || '') ? `<a class="chip" style="margin-left:auto;margin-right:4px;text-decoration:none" href="${esc(t.link)}" target="_blank" rel="noopener noreferrer">링크 열기</a>` : ''}<button class="ic" data-a="noise" aria-label="백색소음" style="${noise ? 'color:var(--print)' : ''}">${I.wave}</button></div>
+<div class="mid" data-a="calm"><p class="what"><i class="dot" style="${col(a.subjectId)};margin-right:9px"></i>${esc(t ? t.title : subj(a.subjectId).name)}</p><p class="state" id="fstate"></p><button class="num big" data-a="calm" id="fbig" aria-label="시간만 크게 보기"></button><div class="prog" id="fbub" role="progressbar" aria-label="예상 시간 중 공부한 비율" hidden></div><p class="fend" id="fend"></p>
+${t && t.amount ? `<div class="step"><button data-a="did" data-v="-1" aria-label="하나 줄이기">−1</button><span class="v" id="fdid">${t.did || 0}/${t.amount}${esc(t.unit)}</span><button data-a="did" data-v="1">+1</button><button data-a="did" data-v="5">+5</button></div>` : ''}</div>
+<div class="modes">${[['free', '자유'], ['pomo', `뽀모도로 ${S.settings.pomo.join('/')}`], ['exam', m.type === 'exam' ? `시험 ${m.min}분` : '시험 시간']].map(([v, l]) => `<button class="chip" data-a="mode" data-v="${v}" aria-pressed="${m.type === v}">${l}</button>`).join('')}</div>
+<div class="ctl"><button class="btn ghost" data-a="finish">끝내기</button><button class="btn" data-a="${a.runFrom ? 'pause' : 'resume'}">${a.runFrom ? '일시정지' : rest ? '다시 집중' : '이어서'}</button></div></div>`;
+  tick();
+}
+function tick() {
+  const a = S.active; if (!a) { if (document.title !== title0) document.title = title0; return; }
+  const n = now(), ms = runMs(a), m = a.mode; let show = ms, st = '';
+  if (m.type === 'pomo') {
+    const [w, r] = S.settings.pomo;
+    if (a.restFrom) { const left = a.restFrom + r * MIN - n; show = Math.abs(left); st = left > 0 ? '쉬는 시간이 이만큼 남았어요' : '쉬는 시간이 끝난 지 이만큼 됐어요'; }
+    else { show = Math.max(0, w * MIN - (a.roundMs || 0) - (a.runFrom ? n - a.runFrom : 0)); st = `${a.round || 1}번째 집중${a.runFrom ? '' : ', 멈춤'}`; }
+  } else if (m.type === 'exam') { const left = m.min * MIN - ms + (a.base || 0); show = Math.abs(left); st = left >= 0 ? `${m.min}분 중 남은 시간` : '시험 시간을 넘긴 시간'; if (!a.runFrom) st += ', 멈춤'; }
+  else if (!a.runFrom) st = `${C.clockText(a.pausedAt || n)}부터 멈춰 있어요`;
+  const txt = hms(show + (show !== ms ? 999 : 0));
+  document.title = `${a.runFrom ? '' : '멈춤 '}${hms(ms)} ${subj(a.subjectId).name}`;
+  $$('[data-live]').forEach(x => { x.textContent = txt; });
+  const big = $('#fbig'); if (!$('#focus').open || !big) return;
+  big.textContent = txt; big.classList.toggle('long', txt.length > 5); $('#fstate').textContent = st;
+  const t = task(a.taskId), k = today(), used = t ? C.spent(S, t.id, n) : ms / MIN, sp = C.speeds(S, n).get(a.subjectId);
+  const plan = t ? (t.est || C.DEFAULT_EST) * (sp ? sp.ratio : 1) : 0;
+  // 막대는 목표 시간이 있을 때만: 할 일의 예상 시간, 또는 시험 시간
+  const aim = t ? plan : m.type === 'exam' ? m.min : 0, past = t ? used : Math.max(0, ms / MIN - (a.base || 0) / MIN), part = aim ? past / aim : 0, pct = Math.floor(part * 100), bar = $('#fbub');
+  bar.hidden = !aim;
+  const key = aim + '|' + Math.floor(part * 1000); if (aim && (bub !== key || !bar.children.length)) {
+    bub = key; const on = part > 1 ? 100 / part : part * 100; // 넘기면 넘긴 만큼을 분홍으로 이어 그린다
+    bar.innerHTML = `<span class="track"><i style="width:${on.toFixed(1)}%"></i>${part > 1 ? '<i class="ot"></i>' : ''}</span><span class="num${part > 1 ? ' ot' : ''}">${pct}%</span>`;
+    bar.setAttribute('aria-valuenow', Math.min(100, pct)); bar.setAttribute('aria-valuetext', pct + '%');
+  }
+  const f = C.forecast(S, k, n), seg = t && f.segs.filter(x => x.id === t.id);
+  $('#fend').innerHTML = (t ? seg && seg.length ? `이 일은 <b>${C.clockText(seg[seg.length - 1].e)}</b>` : '' : '') + (f.empty || (t && f.segs.every(x => x.id === t.id)) ? (t ? '에 끝나요' : '') : `${t ? ', ' : ''}오늘은 <b>${C.clockText(f.end)}</b>에 끝나요`);
+  const mid = $('.fz .mid'), q = Math.floor(n / 60000) % 4; mid.style.transform = calm ? `translate(${[0, 6, 6, 0][q]}px,${[0, 0, 8, 8][q]}px)` : ''; // 화면 번인 방지
+}
+let bub = ''; const title0 = document.title;
+$('#focus').addEventListener('close', () => { calm = false; wake(); render(); });
+
+/* ================= 아래 창 ================= */
+let onSheetClose = null, draft = null;
+function sheet(title, body, foot, close) {
+  const d = $('#sheet'); onSheetClose = close || null;
+  d.innerHTML = `<div class="sh"><div class="shhead"><h2 tabindex="-1" autofocus>${title}</h2><button class="x" data-a="close" aria-label="닫기">${I.x}</button></div>${body}${foot ? `<div class="shfoot">${foot}</div>` : ''}</div>`;
+  d.setAttribute('aria-label', title.replace(/<[^>]*>/g, '')); if (!d.open) d.showModal(); d.scrollTop = 0;
+}
+function closeSheet() { const d = $('#sheet'); if (d.open) d.close(); }
+$('#sheet').addEventListener('close', () => { if ($('#sheet').open) return; const f = onSheetClose; onSheetClose = null; draft = null; if (f) f(); render(); });
+$('#sheet').addEventListener('click', e => { if (e.target.id === 'sheet') closeSheet(); });
+let toastT, undoOn = false;
+function hideUndo() { if (undoOn) clearToast(); }
+function clearToast() { undoOn = false; clearTimeout(toastT); const el = $('#toast'); el.innerHTML = ''; try { el.hidePopover(); } catch (e) {} }
+function toast(msg, act, fn) {
+  const el = $('#toast'); clearTimeout(toastT); el.classList.toggle('up', $('#focus').open);
+  el.innerHTML = `<div><span class="p">${esc(msg)}</span>${act ? `<button>${act}</button>` : ''}</div>`;
+  undoOn = !!act; if (act) $('button', el).onclick = () => { hide(); fn(); };
+  if (el.showPopover) { el.setAttribute('popover', 'manual'); try { el.hidePopover(); } catch (e) {} try { el.showPopover(); } catch (e) {} }
+  const hide = () => { undoOn = false; el.innerHTML = ''; try { el.hidePopover(); } catch (e) {} };
+  toastT = setTimeout(hide, act ? 6000 : 3500);
+}
+const chips = (name, list, val) => `<div class="chips" role="group">${list.map(([v, l, c]) => `<button class="chip" type="button" data-a="pick" data-k="${name}" data-v="${esc(v)}" aria-pressed="${String(val) === String(v)}">${c != null ? `<i class="dot" style="--c:var(--c${c})"></i>` : ''}${l}</button>`).join('')}</div>`;
+const dayChips = days => `<div class="chips">${[1, 2, 3, 4, 5, 6, 0].map(d => `<button class="chip" type="button" data-a="pickday" data-v="${d}" aria-pressed="${days.includes(d)}">${C.DOW[d]}</button>`).join('')}</div>`;
+
+/* ---------- 할 일 추가·수정 ---------- */
+const ctx = () => ({ today: today(), subjects: S.subjects });
+// 날짜 없이 온 AI 답은, 부탁할 때 고른 첫날로 넣는다(그날 부탁한 것만).
+const planBase = () => { const [on, from] = (ls.get('mysi.from') || '').split('|'); return on === today() && from >= today() ? from : today(); };
+const ESTS = [15, 30, 45, 60, 90];
+function taskSheet(t, opt = {}) {
+  const isNew = !t.id, k = today();
+  draft = { kind: 'task', id: t.id, title: t.title || '', subjectId: t.subjectId || null, est: t.est || null, date: t.date || k, at: t.at || '', must: !!t.must, amount: t.amount || '', unit: t.unit || '문항', link: t.link || '', did: t.did || 0, touched: isNew ? {} : { all: 1 }, count: opt.count || 0, more: opt.more, home: t.date || k };
+  drawTask();
+  if (isNew) { const i = $('#tt'); if (i) i.focus(); }
+}
+function drawTask() {
+  const d = draft, k = today(), isNew = !d.id, dates = [[k, '오늘'], [C.addDays(k, 1), '내일']]; if (!dates.some(x => x[0] === d.date)) dates.push([d.date, C.dateText(d.date)]);
+  const extra = d.est && !ESTS.includes(d.est);
+  sheet(isNew ? d.count ? `${d.count}개 추가했어요` : '할 일 추가' : '할 일 수정', `<form id="tf"><input type="text" id="tt" class="title" maxlength="200" autocomplete="off" enterkeyhint="done" aria-label="할 일" value="${esc(d.title)}" placeholder="수학 기출 20문항 50분"></form>
+${isNew ? '<p class="note">과목, 시간, 날짜를 이어서 쓰면 아래가 저절로 골라져요. 예) 내일 영어 단어 40개 20분 필수</p>' : ''}
+<div class="f"><span>과목</span>${chips('subjectId', S.subjects.map(s => [s.id, esc(s.name), s.color]), d.subjectId)}</div>
+<div class="f"><span>예상 시간</span><div class="chips">${ESTS.map(v => `<button class="chip" type="button" data-a="pick" data-k="est" data-v="${v}" aria-pressed="${d.est === v}">${C.dur(v)}</button>`).join('')}<label class="chip" ${extra ? 'aria-pressed="true"' : ''}><input type="number" inputmode="numeric" min="1" max="900" id="te" aria-label="예상 시간 직접 입력(분)" placeholder="직접" value="${extra ? d.est : ''}">분</label></div></div>
+<div class="f"><span>날짜</span><div class="chips">${dates.map(([v, l]) => `<button class="chip" type="button" data-a="pick" data-k="date" data-v="${v}" aria-pressed="${d.date === v}">${l}</button>`).join('')}<button class="chip" type="button" data-a="pickdate">다른 날</button><input type="date" id="td" min="${k}" value="${d.date}" aria-label="날짜" hidden></div></div>
+<div class="f chips"><button class="chip" type="button" data-a="flip" data-k="must" aria-pressed="${d.must}">필수</button></div>
+<details ${d.more || d.at || d.link || (d.amount && !isNew) ? 'open' : ''}><summary>분량, 시작 시각, 링크 정하기</summary><div class="two"><label class="f" style="margin-top:0"><span>분량</span><input type="number" inputmode="numeric" id="ta" min="0" max="9999" value="${d.amount}" placeholder="20"></label><label class="f" style="margin-top:0"><span>단위</span><select id="tu">${['문항', '쪽', '지문', '작품', '편', '단어', '개', '강', '회', '세트'].map(u => `<option ${u === d.unit ? 'selected' : ''}>${u}</option>`).join('')}</select></label></div>
+<label class="f"><span>시작 시각 (정해진 경우만)</span><input type="time" id="tm" value="${d.at}"></label><label class="f"><span>같이 열 링크 (고전서재, 인강 등)</span><input type="url" id="tl" value="${esc(d.link)}" placeholder="https://"></label></details>
+${!isNew && d.link && /^https?:/i.test(d.link) ? `<a class="btn ghost wide" style="margin-top:14px" href="${esc(d.link)}" target="_blank" rel="noopener noreferrer">링크 열기</a>` : ''}`,
+    isNew ? '<button class="btn" data-a="tsave">추가</button>' : '<button class="btn ghost" data-a="tdel">삭제</button><button class="btn" data-a="tsave">저장</button>', null);
+}
+function syncTask(e) { // 한 줄 입력을 읽어 아래 선택지를 맞춘다
+  const d = draft; if (!d || d.kind !== 'task') return;
+  const id = e.target.id, v = e.target.value;
+  if (id === 'te') { d.est = Math.min(900, Math.max(0, +v || 0)) || null; d.touched.est = 1; marks(); }
+  if (id === 'ta') { d.amount = v; d.touched.amount = 1; } if (id === 'tu') { d.unit = v; d.touched.amount = 1; } if (id === 'tm') { d.at = v; d.touched.at = 1; } if (id === 'tl') d.link = v.trim();
+  if (id === 'td' && v) { d.date = v < today() ? today() : v; d.touched.date = 1; keepTitle(); drawTask(); }
+  if (id === 'tt') {
+    d.title = v; if (d.touched.all) return;
+    const q = C.quick(v, ctx()), s = q.subject && C.matchSubject(q.subject, S.subjects);
+    if (!d.touched.subjectId) d.subjectId = s ? s.id : null; if (!d.touched.est) d.est = q.est; if (!d.touched.date) d.date = q.date && q.date >= today() ? q.date : d.home; if (!d.touched.must) d.must = q.must; if (!d.touched.at) d.at = q.at || ''; if (!d.touched.amount) { d.amount = q.amount || ''; d.unit = q.unit || '문항'; }
+    if (q.link) { d.link = q.link; $('#tl').value = q.link; }
+    marks(); $('#ta').value = d.amount; $('#tu').value = d.unit; $('#tm').value = d.at;
+  }
+}
+const keepTitle = () => { const i = $('#tt'); if (i) draft.title = i.value; };
+function marks() {
+  const d = draft;
+  $$('#sheet [data-a=pick]').forEach(b => b.setAttribute('aria-pressed', String(d[b.dataset.k]) === b.dataset.v)); $$('#sheet [data-a=flip]').forEach(b => b.setAttribute('aria-pressed', !!d[b.dataset.k]));
+  const te = $('#te'); if (te) { const ex = d.est && !ESTS.includes(d.est); if (document.activeElement !== te) te.value = ex ? d.est : ''; te.parentNode.setAttribute('aria-pressed', !!ex); }
+  const row = $('#td') && $('#td').parentNode; // 입력칸은 건드리지 않고 날짜 단추만 바꾼다(한글 조합이 끊기지 않게)
+  if (row && !$$('[data-k=date]', row).some(b => b.dataset.v === d.date)) {
+    let x = $$('[data-k=date]', row)[2]; if (!x) { x = $('[data-k=date]', row).cloneNode(); row.insertBefore(x, $('[data-a=pickdate]', row)); }
+    x.dataset.v = d.date; x.textContent = C.dateText(d.date); x.setAttribute('aria-pressed', 'true');
+  }
+}
+function saveTask() {
+  keepTitle(); const d = draft; let title = d.title.trim();
+  if (!d.touched.all) { const q = C.quick(title, ctx()); if (q.title) title = q.title; }
+  if (!title) { $('#tt').focus(); return toast('무엇을 할지 적어 주세요.'); }
+  const link = /^https?:\/\//i.test(d.link) ? d.link : '', amount = +d.amount > 0 ? Math.round(+d.amount) : null;
+  const v = { title, subjectId: d.subjectId, est: d.est || null, date: d.date, at: /^\d\d:\d\d$/.test(d.at) ? d.at : null, must: d.must, amount, unit: amount ? d.unit : null, link };
+  if (d.id && !amount) v.did = 0;
+  commit(() => {
+    if (d.id) { const t = task(d.id); if (!t) return; if (t.date !== v.date) { v.o = maxOrder(v.date) + 1; v.did = t.did; } if (t.done && t.date !== v.date) v.done = null; if (t.subjectId !== v.subjectId) S.sessions.forEach(x => { if (x.taskId === t.id) x.subjectId = v.subjectId; }); Object.assign(t, v); if (S.active && S.active.taskId === t.id) S.active.subjectId = v.subjectId; }
+    else S.tasks.push({ id: C.uid(), o: maxOrder(v.date) + 1, ...v });
+  }, { plan: true });
+  if (d.id) { closeSheet(); return; }
+  const f = C.forecast(preview(v.date), v.date, now()); buzz(10);
+  toast(`${v.date === today() ? '오늘은' : C.dateText(v.date) + '은'} ${C.clockText(f.end)}에 끝나요.`);
+  taskSheet({ date: d.home }, { count: d.count + 1 });
+}
+
+/* ---------- 끝낸 뒤, 미룬 일, 줄이기 ---------- */
+function stopSheet(r) {
+  const t = task(r.taskId); draft = { kind: 'stop', ...r, did: t && t.did || 0, focus: 0 };
+  sheet(`${C.dur(Math.max(1, r.min))} 공부했어요`, `<p>${esc(t ? t.title : subj(r.subjectId).name)}</p>
+${t && t.amount && !t.done ? `<div class="f"><span>어디까지 했나요?</span><div class="step" style="margin-top:0"><button data-a="sdid" data-v="-1" aria-label="하나 줄이기">−1</button><span class="v" id="sdid">${draft.did}/${t.amount}${esc(t.unit)}</span><button data-a="sdid" data-v="1">+1</button><button data-a="sdid" data-v="5">+5</button></div></div>` : ''}
+<div class="f"><span>집중은 어땠나요? (안 골라도 돼요)</span>${chips('focus', [[3, '잘 됐어요'], [2, '보통'], [1, '흐트러졌어요']], 0)}</div>${r.exam && r.subjectId ? '<button class="btn ghost wide" data-a="smock" style="margin-top:16px">이 시험 점수 적어 두기</button>' : ''}<button class="link" data-a="sdrop" style="margin-top:14px;padding:0">이 측정 기록 지우기</button>`,
+    t && !t.done ? '<button class="btn ghost" data-a="sleft">아직 남았어요</button><button class="btn" data-a="sdone">다 끝냈어요</button>' : '<button class="btn" data-a="sleft">확인</button>');
+}
+function applyStop() { const d = draft; if (!d || d.kind !== 'stop') return; if (d.focus) S.sessions.forEach(x => { if (x.run === d.run) x.focus = d.focus; }); const t = task(d.taskId); if (t && t.amount) t.did = d.did; save(); }
+function carrySheet() {
+  const l = carry(), gone = (draft && draft.kind === 'carry' ? draft.gone : []).filter(id => task(id) && task(id).dropped); if (!l.length && !gone.length) return closeSheet();
+  const k = today(), f = C.forecast(S, k, now()), ids = new Set(l.map(t => t.id)), g = C.forecast({ ...S, tasks: S.tasks.map(t => ids.has(t.id) ? { ...t, date: k, at: null, o: 1e6 } : t) }, k, now()); draft = { kind: 'carry', gone };
+  sheet('못 끝낸 일 정리', `<p class="sub">${l.length ? `모두 오늘로 옮기면 ${f.empty ? '' : `${C.clockText(f.end)}에서 `}<b style="color:var(--ink)">${C.clockText(g.end)}</b>에 끝나요.${g.over >= 1 ? ' 취침을 넘겨요.' : ''}` : '다 정리했어요.'}</p>
+${l.map(t => `<div class="pv" style="display:block;padding:14px 0"><b>${esc(t.title)}</b><p class="sub">${esc(subj(t.subjectId).name)}, ${C.dateText(t.date)}${t.est ? ', ' + C.dur(t.est) : ''}${t.moved ? `, ${t.moved}번 미룸` : ''}</p><div class="chips" style="margin-top:8px"><button class="chip" data-a="cmove" data-id="${t.id}" data-v="0">오늘로</button><button class="chip" data-a="cmove" data-id="${t.id}" data-v="1">내일로</button>${(t.est || 0) >= 40 ? `<button class="chip" data-a="csplit" data-id="${t.id}">오늘 반, 내일 반</button>` : ''}<button class="chip" data-a="cdrop" data-id="${t.id}">안 할래요</button></div></div>`).join('')}${gone.map(id => `<div class="item"><span class="grow sub"><s>${esc(task(id).title)}</s></span><button class="link" data-a="cback" data-id="${id}">다시 넣기</button></div>`).join('')}`, l.length > 1 ? `<button class="btn ghost" data-a="cdropall">모두 안 할래요</button><button class="btn" data-a="cmoveall">모두 오늘로</button>` : '');
+}
+function moveTask(t, k) { t.date = k; t.o = maxOrder(k) + 1; t.moved = (t.moved || 0) + 1; t.at = null; }
+function split(t, k1, k2) {
+  const half = Math.round(t.est / 2 / 5) * 5, rest = t.amount ? t.amount - (t.did || 0) : 0, base = t.title, n = Math.ceil(rest / 2);
+  const two = { ...t, id: C.uid(), o: maxOrder(k2) + 1, date: k2, est: t.est - half, title: base + ' (뒤 절반)', did: 0, amount: rest ? rest - n : null, at: null }; moveTask(t, k1); t.est = half; t.title = base + ' (앞 절반)'; if (rest) t.amount = (t.did || 0) + n; two.moved = t.moved; S.tasks.push(two);
+}
+function trimSheet() {
+  const r = C.trim(S, today(), now()), f = C.forecast(S, today(), now()); draft = { kind: 'trim', ids: r.ids };
+  if (!r.ids.length) return sheet('계획 줄이기', `<p>남은 일이 모두 '필수'이거나 지금 하고 있는 일이에요. 하나의 '필수' 표시를 풀거나 취침 시각을 바꿔 보세요.</p>`, '<button class="btn" data-a="close">확인</button>');
+  sheet('계획 줄이기', `<p>아래 ${r.ids.length}개를 내일로 옮기면 <b>${C.clockText(f.end)}</b>에서 <b>${r.empty ? '지금' : C.clockText(r.end)}</b>으로 당겨져요.${r.over >= 1 ? ` 그래도 ${C.dur(r.over)} 넘지만, 나머지는 필수로 표시한 일이에요.` : ''}</p>${r.ids.map(id => { const t = task(id); return `<div class="item"><i class="dot" style="${col(t.subjectId)}"></i><span class="grow"><b>${esc(t.title)}</b><br><span class="sub">${t.est ? C.dur(t.est) : '예상 시간 없음'}</span></span></div>`; }).join('')}<p class="note">'필수'로 표시한 일은 그대로 두고, 목록 아래쪽부터 골랐어요.</p>`, '<button class="btn ghost" data-a="close">그대로 둘게요</button><button class="btn" data-a="trimgo">내일로 옮기기</button>');
+}
+function awaySheet(from) {
+  const a = S.active, t = task(a.taskId), n = now(), max = Math.floor((n - a.runFrom) / MIN); draft = { kind: 'away', max, val: Math.min(max, Math.round((from - a.runFrom) / MIN)) || 1 };
+  sheet('계속 공부하고 있었나요?', `<p><b>${esc(t ? t.title : subj(a.subjectId).name)}</b> 측정이 ${C.clockText(a.runFrom)}부터 ${C.dur(max)}째 돌고 있어요. 끄는 걸 잊었다면 실제로 한 시간만 남길게요.</p>
+<label class="f"><span>실제로 한 시간</span><input type="range" id="aw" min="1" max="${max}" value="${draft.val}" style="width:100%;height:44px;accent-color:var(--ink)"></label><p id="awt" style="font-weight:700"></p>`, '<button class="btn ghost" data-a="awcut">이만큼만 남기기</button><button class="btn" data-a="close">계속 하고 있었어요</button>'); drawAway();
+}
+const drawAway = () => { $('#awt').textContent = `${C.dur(draft.val)} (${C.clockText(S.active.runFrom + draft.val * MIN)}까지)`; };
+
+/* ---------- AI 일정 ---------- */
+let wish = '';
+function aiSheet(step = 1) {
+  const k = today(); draft = { kind: 'ai', step, from: (draft && draft.from) || k, to: (draft && draft.to) || k, range: (draft && draft.range) || 'today' }; drawAi();
+}
+function drawAi() {
+  const d = draft, k = today(), seg = `<div class="seg"><button data-a="aistep" data-v="1" aria-pressed="${d.step === 1}">부탁할 말 만들기</button><button data-a="aistep" data-v="2" aria-pressed="${d.step === 2}">답 붙여넣기</button></div>`;
+  if (d.step === 1) sheet('AI 일정 넣기', `${seg}<div class="f"><span>언제 계획인가요?</span>${chips('range', [['today', '오늘'], ['tomorrow', '내일'], ['week', '앞으로 7일'], ['custom', '직접 정하기']], d.range)}</div>
+${d.range === 'custom' ? `<div class="two"><label class="f"><span>시작</span><input type="date" id="af" min="${k}" value="${d.from}"></label><label class="f"><span>끝</span><input type="date" id="at" min="${d.from}" value="${d.to}"></label></div>` : ''}
+<label class="f"><span>하고 싶은 것, 지금 상황</span><textarea id="aw1" rows="4" placeholder="예) 겨울방학 동안 고전시가 20편 끝내기. 수Ⅰ 삼각함수가 약함. 목요일은 저녁에 약속 있음.">${esc(wish)}</textarea></label>
+<p class="note">과목별 실제 속도, 못 끝낸 일, D-day, 학원 시간은 앱이 알아서 붙여요.</p><details><summary>AI에게 보낼 글 미리 보기</summary><div class="prompt" id="apv"></div></details>`, `${navigator.share ? '<button class="btn ghost" data-a="aishare">AI 앱으로 보내기</button>' : ''}<button class="btn" data-a="aicopy">글 복사하기</button>`);
+  else sheet('AI 일정 넣기', `${seg}<label class="f"><span>AI가 준 답을 통째로 붙여넣으세요</span><textarea id="ain" rows="9" placeholder="2026-12-24 | 수학 | 수열 기출 20문항 | 60분 | 필수">${esc(d.text || '')}</textarea></label>
+<p class="note">앞뒤 설명이 섞여 있어도 괜찮고, 표나 목록 모양이어도 읽어요. 앱으로 설치했다면 AI 답 글을 선택한 뒤 공유에서 몇시끝을 골라도 돼요.</p>`, '<button class="btn ghost" data-a="aipaste">붙여넣기</button><button class="btn" data-a="airead">할 일로 바꾸기</button>');
+  if (d.step === 1) promptPv();
+}
+function aiRange() { const d = draft, k = today(); if (d.range === 'today') d.from = d.to = k; if (d.range === 'tomorrow') d.from = d.to = C.addDays(k, 1); if (d.range === 'week') { d.from = k; d.to = C.addDays(k, 6); } }
+const aiText = () => C.planPrompt(S, now(), { from: draft.from, to: draft.to, wish });
+const promptPv = () => { const e = $('#apv'); if (e) e.textContent = aiText(); };
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch (e) {
+    const t = document.createElement('textarea'); t.value = text; t.style.cssText = 'position:fixed;opacity:0'; ($('#sheet').open ? $('#sheet') : document.body).append(t); t.select(); let ok = false; try { ok = document.execCommand('copy'); } catch (e) {} t.remove(); return ok;
+  }
+}
+function readPlan(text) {
+  clearToast();
+  const r = C.parsePlan(text, { ...ctx(), base: planBase() }), has = new Set(S.tasks.map(t => t.date + '|' + t.title.replace(/\s/g, '')));
+  if (!(r.tasks.length + r.routines.length + r.ddays.length + r.fixed.length + r.mocks.length)) { draft = { ...draft, kind: 'ai', step: 2, text }; drawAi(); return toast(/^\s*https?:\/\/\S+\s*$/.test(text) ? '링크만 왔어요. AI 답 글을 복사해서 붙여넣어 주세요.' : text.trim() ? '할 일로 바꿀 줄을 찾지 못했어요. AI 답 전체를 넣었는지 확인해 주세요.' : '먼저 AI 답을 붙여넣어 주세요.'); }
+  const T = r.tasks.map(t => ({ ...t, dup: has.has(t.date + '|' + t.title.replace(/\s/g, '')) })).map(t => ({ ...t, on: !t.past && !t.dup })).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  draft = { kind: 'imp', tasks: T, routines: r.routines.map(x => ({ ...x, on: !S.routines.some(y => y.title === x.title) })), ddays: r.ddays.map(x => ({ ...x, on: !S.ddays.some(y => y.name === x.name && y.date === x.date) })), fixed: r.fixed.map(x => ({ ...x, on: !(x.date && x.date < today()) && !S.fixed.some(y => y.name === x.name && y.start === x.start && (y.date || '') === (x.date || '')) })), mocks: r.mocks.map(x => ({ ...x, on: x.date <= today() && !S.mocks.some(y => y.date === x.date && y.name === x.name && x.scores.every(z => { const s = C.matchSubject(z.subject, S.subjects); return s && y.scores[s.id]; })) })), skipped: r.skipped, replace: false };
+  drawImp();
+}
+const impState = k => { // 넣었을 때를 미리 계산
+  const d = draft, w = C.dowOf(k), st0 = preview(k);
+  const st = { ...st0, fixed: S.fixed.concat(d.fixed.filter(x => x.on).map((x, i) => ({ ...x, id: 'q' + i }))) }; let tasks = d.replace ? st.tasks.filter(t => t.date !== k || t.done || t.rid || (S.active && S.active.taskId === t.id)) : st.tasks;
+  tasks = tasks.concat(d.tasks.filter(t => t.on && t.date === k).map((t, i) => { const s = t.subject && C.matchSubject(t.subject, S.subjects); return { ...t, id: 'p' + i, subjectId: s ? s.id : null, o: 1e5 + i }; }), d.routines.filter(x => x.on && x.days.includes(w)).map((x, i) => { const s = x.subject && C.matchSubject(x.subject, S.subjects); return { ...x, id: 'v' + i, date: k, subjectId: s ? s.id : null, o: 2e6 + i }; })); return { ...st, tasks };
+};
+const endNote = k => { const f = C.forecast(impState(k), k, now()); return f.empty ? '' : `${C.clockText(f.end)}에 끝${f.over >= 1 ? `, <span class="danger">취침 ${C.dur(f.over)} 초과</span>` : ''}`; };
+function drawImp() {
+  const d = draft, top = $('#sheet').scrollTop, days = [...new Set(d.tasks.map(t => t.date))], names = [...new Set([...S.subjects.map(s => s.name), ...d.tasks.map(t => t.subject), ...d.routines.map(t => t.subject), ...[].concat(...d.mocks.map(m => m.scores.map(x => x.subject)))].filter(Boolean))];
+  const fresh = names.filter(n => !C.matchSubject(n, S.subjects)), cnt = [...d.tasks, ...d.routines, ...d.ddays, ...d.fixed, ...d.mocks].filter(x => x.on).length, clash = days.some(k => S.tasks.some(t => t.date === k && !t.done && !t.rid));
+  const mk = (on, g, i) => `<button class="box" data-a="iflip" data-g="${g}" data-i="${i}" role="checkbox" aria-checked="${on}" aria-label="넣기"><i></i></button>`;
+  const simple = (g, l, f) => d[g].length ? `<p class="dayh">${l}</p>${d[g].map((x, i) => `<div class="pv${x.on ? ' done' : ' off'}">${mk(x.on, g, i)}<div class="ed" style="align-self:center">${f(x)}</div></div>`).join('')}` : '';
+  sheet('이대로 넣을까요?', `${days.map(k => `<div class="dayh"><button class="daybtn" data-a="iday" data-v="${k}" aria-label="${C.dateText(k)} 날짜 바꾸기">${C.dateText(k)}</button><input type="date" data-iday="${k}" min="${today()}" value="${k}" aria-label="옮길 날짜" hidden><span class="sub" data-end="${k}" style="font-weight:600">${endNote(k)}</span></div>${d.tasks.map((t, i) => t.date !== k ? '' : `<div class="pv${t.on ? ' done' : ' off'}">${mk(t.on, 'tasks', i)}<div class="ed"><input type="text" data-imp="title" data-i="${i}" value="${esc(t.title)}" aria-label="할 일"><div><select data-imp="subject" data-i="${i}" aria-label="과목"><option value="">과목 없음</option>${names.map(n => `<option ${n === t.subject ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select><label class="m"><input type="number" inputmode="numeric" data-imp="est" data-i="${i}" value="${t.est || ''}" placeholder="?" aria-label="예상 시간(분)">분</label></div>${t.dup || t.past || t.must || t.at ? `<span class="sub">${[t.must && '필수', t.at && t.at + ' 시작', t.dup && '이미 있는 할 일', t.past && '지난 날짜'].filter(Boolean).join(', ')}</span>` : ''}</div></div>`).join('')}`).join('')}
+${simple('routines', '반복 할 일', x => `<b>${esc(x.title)}</b><span class="sub">${C.daysText(x.days)}${x.est ? ', ' + C.dur(x.est) : ''}</span>`)}${simple('fixed', '공부 못 하는 시간', x => `<b>${esc(x.name)}</b><span class="sub">${x.date ? C.dateText(x.date) : C.daysText(x.days)} ${x.start}~${x.end}</span>`)}${simple('ddays', 'D-day', x => `<b>${esc(x.name)}</b><span class="sub">${C.dateText(x.date)}</span>`)}
+${simple('mocks', '모의고사 성적', x => `<b>${esc(x.name)}</b><span class="sub">${C.dateText(x.date)}, ${x.kind === 'own' ? '학원·사설' : '학평·모평'}</span>${x.scores.map(z => `<span>${esc(z.subject)} ${C.scoreText(z)}${C.whyText(z) ? `<span class="sub">, ${C.whyText(z)}</span>` : ''}</span>`).join('')}`)}
+${clash ? `<div class="f chips"><button class="chip" data-a="ireplace" aria-pressed="${d.replace}">그 날의 안 끝난 일은 지우고 넣기</button></div>` : ''}
+${fresh.length ? `<p class="note">${fresh.map(esc).join(', ')} 과목은 새로 만들어요.</p>` : ''}${d.skipped.length ? `<details><summary>읽지 못한 줄 ${d.skipped.length}개</summary><div class="prompt" style="margin-top:0">${d.skipped.map(esc).join('\n')}</div></details>` : ''}`, `<button class="btn ghost" data-a="aistep" data-v="2" style="flex:.6">뒤로</button><button class="btn" data-a="igo" ${cnt ? '' : 'disabled'}>${cnt}개 넣기</button>`);
+  $('#sheet').scrollTop = top;
+}
+function addSubject(name) { const used = S.subjects.map(s => s.color), c = [0, 1, 2, 3, 4, 5, 6, 7].find(x => !used.includes(x)), s = { id: C.uid(), name: name.slice(0, 20), color: c == null ? S.subjects.length % 8 : c }; S.subjects.push(s); return s; }
+const subId = n => { if (!n) return null; const s = C.matchSubject(n, S.subjects); return (s || addSubject(n)).id; };
+function importGo() {
+  const d = draft, days = [...new Set(d.tasks.filter(t => t.on).map(t => t.date))], n = [...d.tasks, ...d.routines, ...d.ddays, ...d.fixed, ...d.mocks].filter(x => x.on).length;
+  commit(() => {
+    if (d.replace) S.tasks = S.tasks.filter(t => !days.includes(t.date) || t.done || t.rid || (S.active && S.active.taskId === t.id));
+    for (const t of d.tasks) if (t.on && t.title.trim()) S.tasks.push({ id: C.uid(), date: t.date, subjectId: subId(t.subject), title: t.title.trim(), est: t.est || null, at: t.at, must: t.must, amount: t.amount || null, unit: t.unit || null, link: t.link || '', o: maxOrder(t.date) + 1 });
+    for (const r of d.routines) if (r.on) S.routines.push({ id: C.uid(), days: r.days, subjectId: subId(r.subject), title: r.title, est: r.est, at: r.at, must: r.must, amount: r.amount || null, unit: r.unit || null });
+    for (const x of d.ddays) if (x.on) S.ddays.push({ id: C.uid(), name: x.name, date: x.date });
+    for (const x of d.fixed) if (x.on) S.fixed.push({ id: C.uid(), name: x.name, days: x.days, date: x.date || null, start: x.start, end: x.end });
+    for (const x of d.mocks) if (x.on) { let m = S.mocks.find(y => y.date === x.date && y.name === x.name); if (!m) S.mocks.push(m = { id: C.uid(), at: now(), date: x.date, name: x.name.slice(0, 30), kind: x.kind, scores: {} }); for (const { subject, ...z } of x.scores) { const id = subId(subject), nm = subj(id).name; if (C.ABS[nm] && z.raw != null) z.grade = C.absGrade(nm, z.raw); m.scores[id] = { ...m.scores[id], ...z }; } }
+  }, { plan: true });
+  const k = today(); if (d.mocks.some(x => x.on) && !days.length) { rec = 'mock'; mockSub = null; showMetric([].concat(...d.mocks.filter(x => x.on).map(x => x.scores))); closeSheet(); if (tab !== 'rec') goTab('rec'); else render(); return toast(`${n}개를 넣었어요.`); }
+  tab = days.length && !days.includes(k) ? 'plan' : 'today'; if (tab === 'plan') planKey = days[0]; closeSheet(); scrollTo(0, 0); toast(`${n}개를 넣었어요.`);
+}
+function promptSheet(title, text, lead) { draft = { kind: 'prompt', text }; sheet(title, `<p>${lead}</p><div class="prompt" style="max-height:46dvh">${esc(text)}</div>`, `${navigator.share ? '<button class="btn ghost" data-a="pshare">AI 앱으로 보내기</button>' : ''}<button class="btn" data-a="pcopy">글 복사하기</button>`); }
+
+/* ---------- 작은 창들 ---------- */
+function ddaySheet(x) { draft = { kind: 'dday', id: x && x.id }; const suneung = !x && today() < '2027-11-18' && !S.ddays.some(d => d.date === '2027-11-18'); sheet(x ? 'D-day 수정' : 'D-day 추가', `${suneung ? '<div class="chips"><button class="chip" data-a="suneung">2028학년도 수능 (2027년 11월 18일)</button></div>' : ''}<label class="f"><span>이름</span><input type="text" id="n1" maxlength="20" value="${x ? esc(x.name) : ''}" placeholder="기말고사"></label><label class="f"><span>날짜</span><input type="date" id="n2" value="${x ? x.date : ''}"></label>`, `${x ? '<button class="btn ghost" data-a="rm" data-g="ddays">삭제</button>' : ''}<button class="btn" data-a="ddsave">저장</button>`); }
+function fixedSheet(x) { draft = { kind: 'fixed', id: x && x.id, days: x ? [...x.days] : [], once: x && x.date ? 'once' : 'week' }; sheet(x ? '공부 못 하는 시간 수정' : '공부 못 하는 시간 추가', `<label class="f" style="margin-top:0"><span>이름</span><input type="text" id="n1" maxlength="20" value="${x ? esc(x.name) : ''}" placeholder="수학 학원, 저녁 식사, 약속"></label><div class="f"><span>언제</span>${chips('once', [['week', '매주'], ['once', '하루만']], draft.once)}</div><div class="f" id="wk" ${draft.once === 'once' ? 'hidden' : ''}><span>요일</span>${dayChips(draft.days)}</div><label class="f" id="od" ${draft.once === 'week' ? 'hidden' : ''}><span>날짜</span><input type="date" id="n4" min="${today()}" value="${x && x.date || planKey || today()}"></label><div class="two"><label class="f"><span>시작</span><input type="time" id="n2" value="${x ? x.start : '19:00'}"></label><label class="f"><span>끝</span><input type="time" id="n3" value="${x ? x.end : '22:00'}"></label></div>`, `${x ? '<button class="btn ghost" data-a="rm" data-g="fixed">삭제</button>' : ''}<button class="btn" data-a="fsave">저장</button>`); }
+function routineSheet(x) { draft = { kind: 'routine', id: x && x.id, days: x ? [...x.days] : [0, 1, 2, 3, 4, 5, 6], subjectId: x ? x.subjectId : null, est: x ? x.est : 30 }; sheet(x ? '반복 할 일 수정' : '반복 할 일 추가', `<label class="f" style="margin-top:0"><span>할 일</span><input type="text" id="n1" maxlength="200" value="${x ? esc(x.title) : ''}" placeholder="영어 단어 40개"></label><div class="f"><span>요일</span>${dayChips(draft.days)}</div><div class="f"><span>과목</span>${chips('subjectId', S.subjects.map(s => [s.id, esc(s.name), s.color]), draft.subjectId)}</div><label class="f"><span>예상 시간(분)</span><input type="number" inputmode="numeric" id="n2" min="1" max="900" value="${draft.est || ''}"></label>`, `${x ? '<button class="btn ghost" data-a="rm" data-g="routines">삭제</button>' : ''}<button class="btn" data-a="rsave">저장</button>`); }
+function subjectSheet(x) { const used = S.subjects.map(s => s.color); draft = { kind: 'subject', id: x && x.id, color: x ? x.color : [0, 1, 2, 3, 4, 5, 6, 7].find(c => !used.includes(c)) ?? 0 }; sheet(x ? '과목 수정' : '과목 추가', `<label class="f" style="margin-top:0"><span>이름</span><input type="text" id="n1" maxlength="20" value="${x ? esc(x.name) : ''}" placeholder="한국사"></label><div class="f"><span>색</span><div class="colors">${['파랑', '주황', '청록', '노랑', '분홍', '초록', '보라', '빨강'].map((n, c) => `<button data-a="color" data-v="${c}" style="--c:var(--c${c})" aria-label="${n}" aria-pressed="${c === draft.color}"></button>`).join('')}</div></div>${x ? '<p class="note">과목을 지워도 그동안의 기록은 남아요.</p>' : ''}`, `${x && S.subjects.length > 1 ? '<button class="btn ghost" data-a="subdel">삭제</button>' : ''}<button class="btn" data-a="subsave">저장</button>`); }
+function sessSheet(x, k, tid) {
+  const t0 = task(tid), h = m => C.pad(new Date(m).getHours()) + ':' + C.pad(new Date(m).getMinutes());
+  draft = { kind: 'sess', id: x && x.id, day: x ? C.dayKey(x.s, S.settings.startHour) : k, subjectId: x ? x.subjectId : S.subjects[0].id, s0: x && x.s, e0: x && x.e, hs: x && h(x.s), he: x && h(x.e) };
+  if (!x && k === today()) { // 방금 한 일로 보고 시각을 미리 채운다
+    const n = Math.floor(now() / MIN) * MIN, last = C.daySessions(S, k, n).pop(), len = ((t0 && t0.est) || 30) * MIN;
+    let s = n - len; if (last && last.e > s && n - last.e >= 5 * MIN) s = Math.ceil(last.e / MIN) * MIN; draft.hs = h(s); draft.he = h(n); draft.s0 = s; draft.e0 = n;
+  }
+  if (t0) { draft.taskId = tid; if (t0.subjectId) draft.subjectId = t0.subjectId; }
+  const ts = C.tasksOn(S, draft.day);
+  sheet(x ? '기록 고치기' : '기록 직접 넣기', `<p class="sub">${C.dateText(draft.day)}</p><div class="f"><span>과목</span>${chips('subjectId', S.subjects.map(s => [s.id, esc(s.name), s.color]), draft.subjectId)}</div>${ts.length ? `<label class="f"><span>어떤 할 일이었나요?</span><select id="n1"><option value="">정하지 않음</option>${ts.map(t => `<option value="${t.id}" ${(x ? x.taskId : tid) === t.id ? 'selected' : ''}>${esc(t.title)}</option>`).join('')}</select></label>` : ''}<div class="two"><label class="f"><span>시작</span><input type="time" id="n2" value="${draft.hs || ''}"></label><label class="f"><span>끝</span><input type="time" id="n3" value="${draft.he || ''}"></label></div>`, `${x ? '<button class="btn ghost" data-a="sessdel">삭제</button>' : ''}<button class="btn" data-a="sesssave">저장</button>`);
+}
+function installSheet() {
+  if (installEvt) { installEvt.prompt(); installEvt.userChoice.finally(() => { installEvt = null; render(); }); return; }
+  sheet('앱으로 설치하기', location.protocol === 'https:' ? `<p>갤럭시에서 이 주소를 크롬이나 삼성 인터넷으로 열고 따라 하세요.</p><ol class="how"><li><b>크롬:</b> 오른쪽 위 점 세 개, 홈 화면에 추가, 설치</li><li><b>삼성 인터넷:</b> 주소창 옆 설치 아이콘을 누르거나, 아래 메뉴에서 현재 페이지 추가, 홈 화면</li></ol><p class="note">설치하면 인터넷이 없어도 열리고, 다른 앱의 공유 메뉴에도 몇시끝이 나타나요.</p>` : `<p>설치하려면 이 폴더를 먼저 웹사이트로 올려야 해요. 같이 있는 설치 방법 파일에 순서를 적어 뒀어요.</p>`, '<button class="btn" data-a="close">확인</button>');
+}
+function welcome() {
+  draft = { kind: 'welcome' };
+  sheet('두 가지만 정하고 시작해요', `<p class="sub">나중에 설정에서 바꿀 수 있어요.</p><label class="f"><span>보통 몇 시에 자나요?</span><input type="time" id="n1" value="${S.settings.bed}"></label><label class="f"><span>공부는 보통 몇 시에 시작하나요?</span><input type="time" id="n2" value="${S.settings.begin}"></label><div class="f"><span>D-day</span><div class="chips"><button class="chip" data-a="flip" data-k="sn" aria-pressed="false">2028학년도 수능</button></div></div>`, '<button class="btn" data-a="wsave">시작하기</button>', () => { if (!S.onboarded) { S.onboarded = true; save(); } });
+}
+function shareCard(k) {
+  const W = 1080, c = document.createElement('canvas'), x = c.getContext('2d'), n = now(), list = C.daySessions(S, k, n), by = [...C.bySubject(list)].sort((a, b) => b[1] - a[1]).slice(0, 7), cl = C.cells(S, k, n), on = cl.map((v, i) => v ? i : -1).filter(i => i >= 0), hr = t => Math.floor((t - C.dayStart(k, S.settings.startHour)) / C.HOUR), r0 = on.length ? Math.floor(on[0] / 6) : hr(list[0].s), r1 = on.length ? Math.floor(on[on.length - 1] / 6) : hr(list[list.length - 1].e - 1), rows = r1 - r0 + 1, rh = Math.min(84, 1080 / Math.max(rows, 1)), cs = getComputedStyle(document.documentElement), v = p => cs.getPropertyValue(p).trim(), H = Math.max(760, 430 + by.length * 78 + 110, Math.round(430 + rows * rh + 100)), color = id => v('--c' + subj(id).color);
+  c.width = W; c.height = H; x.fillStyle = v('--tint'); x.fillRect(0, 0, W, H); x.fillStyle = v('--ink'); for (let i = 0; i < 18; i++) x.fillRect(72 + i * 54, 0, 12, 34);
+  x.font = '700 40px Suit'; x.fillText(C.dateText(k), 72, 120); const all = Math.round(C.sum(list)); x.font = '740 230px Digits'; const tt = hmin(all); x.fillText(tt, 66, 326); const tw = x.measureText(tt).width; x.font = '700 40px Suit'; x.fillText('공부', 66 + tw + 22, 324);
+  const ts = C.tasksOn(S, k); if (ts.length) { x.font = '500 34px Suit'; x.fillStyle = v('--ink2'); x.fillText(`할 일 ${ts.length}개 중 ${ts.filter(t => t.done).length}개 완료`, 72, 384); }
+  const gy = 430, gw = 78; for (let r = 0; r < rows; r++) { const y = gy + r * rh; x.fillStyle = v('--ink2'); x.font = '600 26px Suit'; x.fillText(String((S.settings.startHour + r0 + r) % 24), 72, y + rh * .66); for (let i = 0; i < 6; i++) { x.strokeStyle = v('--line'); x.lineWidth = 1.5; x.strokeRect(124 + i * gw, y, gw, rh); const q = cl[(r0 + r) * 6 + i]; if (q) { x.fillStyle = color(q.id); x.fillRect(124 + i * gw, y + 5, gw, rh - 10); } } }
+  by.forEach(([id, m], i) => { const y = gy + 40 + i * 78; x.fillStyle = color(id); x.beginPath(); x.roundRect(660, y - 26, 28, 28, 7); x.fill(); x.fillStyle = v('--ink'); x.font = '650 34px Suit'; let nm = subj(id).name; while (x.measureText(nm).width > 170 && nm.length > 2) nm = nm.slice(0, -1); x.fillText(nm, 704, y); x.font = '700 46px Digits'; x.textAlign = 'right'; x.fillText(hmin(m), 1008, y + 2); x.textAlign = 'left'; });
+  x.fillStyle = v('--ink2'); x.font = '600 28px Suit'; x.fillText('몇시끝', 72, H - 34);
+  sheet('하루 기록 이미지', `<img src="${c.toDataURL('image/png')}" alt="${C.dateText(k)} 공부 기록" style="width:100%;border-radius:10px;border:1px solid var(--line2)">`, '<button class="btn" data-a="cardsave">저장하거나 공유하기</button>'); draft = { kind: 'card', c, k };
+}
+async function deliver(blob, name) {
+  if (!blob) { toast('파일을 만들지 못했어요. 다시 눌러 주세요.'); return false; }
+  if (window.saveFile) return window.saveFile(blob, name, toast); // 클로드 창은 파일을 내보내는 방법이 다르다
+  const f = new File([blob], name, { type: blob.type });
+  if (matchMedia('(pointer:coarse)').matches && navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f] }); return true; } catch (e) { if (e.name === 'AbortError') return false; } }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  toast('저장했어요. 다운로드 폴더에서 볼 수 있어요.'); return true;
+}
+function ask(title, msg, yes, fn) { draft = { kind: 'ask', fn }; sheet(title, `<p>${msg}</p>`, `<button class="btn ghost" data-a="close">취소</button><button class="btn" data-a="askyes">${yes}</button>`); }
+
+/* ================= 누르기 ================= */
+const val = id => { const e = $('#' + id); return e ? e.value.trim() : ''; };
+const renumber = ids => ids.forEach((id, i) => { task(id).o = i + 1; });
+const T5 = /^\d\d:\d\d$/;
+const A = {
+  tab: e => goTab(e.v), close: closeSheet, done: e => complete(e.id), go: e => start({ taskId: e.id }), gosub: e => start({ subjectId: e.id }),
+  edit: e => { const t = task(e.id); if (t) taskSheet(t); }, add: e => taskSheet({ date: e.v }), fold: e => { const f = S.settings.fold || (S.settings.fold = {}); if (f[e.id]) delete f[e.id]; else f[e.id] = 1; save(); render(); },
+  gup: e => commit(() => { const g = [...C.groupsOn(S, today())], i = g.findIndex(x => x[0] === e.id), skip = x => S.settings.hideDone && x[1].every(t => t.done); let j = i + +e.v; while (g[j] && skip(g[j])) j += +e.v; if (i < 0 || !g[j]) return; const [x] = g.splice(i, 1); g.splice(j, 0, x); renumber([].concat(...g.map(y => y[1])).map(t => t.id)); }, { plan: true }),
+  hide: () => { S.settings.hideDone = !S.settings.hideDone; save(); render(); }, order: () => { ordering = !ordering; render(); }, ai: () => { draft = null; aiSheet(1); }, carry: carrySheet, trim: trimSheet,
+  focus: openFocus, fclose: closeFocus, pause: () => pause(), resume: () => resume(), finish,
+  calm: () => { calm = !calm; const z = $('.fz'); z.classList.toggle('calm', calm); if (calm) z.dataset.a = 'calm'; else delete z.dataset.a; if (calm && !ls.get('mysi.calm')) { ls.set('mysi.calm', '1'); toast('화면 아무 데나 누르면 버튼이 다시 나와요.'); } tick(); },
+  mode: e => {
+    const a = S.active; if (!a) return;
+    if (e.v === 'exam') { draft = { kind: 'exam' }; return sheet('시험 시간', `<div class="chips">${[[80, '국어 80분'], [100, '수학 100분'], [70, '영어 70분'], [40, '통합사회·과학 40분'], [30, '한국사 30분']].map(([v, l]) => `<button class="chip" data-a="exam" data-v="${v}">${l}</button>`).join('')}</div><label class="f"><span>직접 정하기(분)</span><input type="number" inputmode="numeric" id="n1" min="1" max="600" placeholder="50"></label>`, '<button class="btn" data-a="exam">이 시간으로 재기</button>'); }
+    if (a.restFrom && e.v !== 'pomo') { a.restFrom = null; a.pausedAt = now(); }
+    a.mode = { type: e.v }; a.roundMs = 0; a.round = 1; if (e.v === 'pomo' && a.runFrom) { const t = now(); closeSeg(t); a.runFrom = t; } S.settings.mode = { type: e.v }; save(); drawFocus();
+  },
+  exam: e => { const m = Math.round(+(e.v || val('n1'))); if (!(m >= 1 && m <= 600)) return toast('1분에서 600분 사이로 적어 주세요.'); const a = S.active; if (a) { if (a.restFrom) { a.restFrom = null; a.pausedAt = now(); } a.mode = { type: 'exam', min: m }; a.base = runMs(a); a.rang = false; S.settings.mode = { type: 'free' }; save(); } closeSheet(); drawFocus(); },
+  did: e => { const t = task(S.active && S.active.taskId); if (!t) return; t.did = Math.max(0, Math.min(t.amount, (t.did || 0) + +e.v)); $('#fdid').textContent = `${t.did}/${t.amount}${t.unit}`; buzz(8); save(); tick(); if (t.did === t.amount && +e.v > 0) toast('분량을 다 채웠어요. 끝내기를 눌러 마무리하세요.'); },
+  noise: () => { const o = [null, 'pink', 'brown', 'white'], i = o.indexOf(noise ? noise.kind : null), k = o[(i + 1) % 4]; playNoise(k); toast(k ? { pink: '빗소리 같은 소음', brown: '낮고 묵직한 소음', white: '백색소음' }[k] : '소음을 껐어요.'); $('[data-a=noise]').style.color = k ? 'var(--print)' : ''; },
+  pick: (e, b) => { const d = draft; if (!d) return; let v = b.dataset.v; const k = b.dataset.k; if (k === 'est' || k === 'focus') v = +v; d[k] = d[k] === v && k !== 'date' && k !== 'range' && k !== 'once' && k !== 'type' ? (k === 'focus' ? 0 : null) : v; if (d.touched) d.touched[k] = 1; if (k === 'range') { aiRange(); drawAi(); } else marks(); if (k === 'once') { $('#wk').hidden = v === 'once'; $('#od').hidden = v !== 'once'; } },
+  flip: (e, b) => { const k = b.dataset.k; draft[k] = !draft[k]; if (draft.touched) draft.touched[k] = 1; b.setAttribute('aria-pressed', draft[k]); },
+  pickday: (e, b) => { const v = +e.v, i = draft.days.indexOf(v); if (i < 0) draft.days.push(v); else draft.days.splice(i, 1); b.setAttribute('aria-pressed', i < 0); },
+  pickdate: () => { const i = $('#td'); i.hidden = false; try { i.showPicker(); } catch (e) { i.focus(); } },
+  tsave: saveTask,
+  tdel: () => { const id = draft.id; if (S.active && S.active.taskId === id) return toast('측정 중인 일이에요. 먼저 측정을 끝내 주세요.'); closeSheet(); commit(() => { S.tasks = S.tasks.filter(t => t.id !== id); }, { plan: true, undo: '할 일을 지웠어요.' }); },
+  sdid: e => { const t = task(draft.taskId); draft.did = Math.max(0, Math.min(t.amount, draft.did + +e.v)); $('#sdid').textContent = `${draft.did}/${t.amount}${t.unit}`; },
+  sleft: () => { applyStop(); closeSheet(); }, sdone: () => { applyStop(); const id = draft.taskId; closeSheet(); complete(id); },
+  smock: () => { applyStop(); const d = draft; mockSheet(null, { subjectId: d.subjectId, min: Math.round(d.min), type: 'own', name: `${subj(d.subjectId).name} 실모` }); },
+  mock: e => mockSheet(S.mocks.find(x => x.id === e.id)), msub: e => { mockSub = e.id; render(); }, metric: e => { S.settings.metric = e.v; save(); render(); }, msave: saveMock, mockai: mockAiSheet,
+  mall: () => { mkeep(); draft.only = null; drawMock(); }, mwhy: e => { mkeep(); draft.open = draft.open === e.id ? null : e.id; drawMock(); },
+  mcount: e => { mkeep(); const v = draft.sc[e.id]; v.why = v.why || {}; v.why[e.v] = Math.min(45, (v.why[e.v] || 0) + 1); buzz(8); drawMock(); }, mclear: e => { mkeep(); delete draft.sc[e.id].why; drawMock(); },
+  mdel: () => { const id = draft.id; closeSheet(); commit(() => { S.mocks = S.mocks.filter(x => x.id !== id); }, { undo: '성적을 지웠어요.' }); },
+  mockcopy: async () => { const ok = await copy(C.SHEET_PROMPT); if (ok) $('#sheet .shfoot').innerHTML = '<button class="btn ghost" data-a="mockcopy">다시 복사</button><button class="btn" data-a="topaste">답 붙여넣기</button>'; toast(ok ? '복사했어요. 성적표 사진과 함께 AI에게 보내세요.' : '복사가 막혀 있어요. 미리 보기에서 직접 선택해 복사해 주세요.'); },
+  mockask: () => promptSheet('AI에게 성적 분석 부탁하기', C.mockPrompt(S, now()), '성적, 틀린 이유, 시험 사이 공부 시간을 글로 만들었어요. AI가 먼저 손볼 2가지를 고르고 할 일로 적어 줘요. 그 답을 다시 붙여넣으면 체크리스트에 들어가요.'),
+  topaste: () => { draft = { kind: 'ai', step: 2, from: today(), to: today(), range: 'today', text: '' }; drawAi(); },
+  sdrop: () => { const run = draft.run; closeSheet(); commit(() => { S.sessions = S.sessions.filter(x => x.run !== run); }, { undo: '측정 기록을 지웠어요.' }); },
+  cmove: e => { commit(() => moveTask(task(e.id), C.addDays(today(), +e.v)), { plan: true }); carrySheet(); },
+  csplit: e => { commit(() => split(task(e.id), today(), C.addDays(today(), 1)), { plan: true }); carrySheet(); },
+  cdrop: e => { commit(() => { task(e.id).dropped = true; }); if (draft && draft.kind === 'carry') draft.gone.push(e.id); carrySheet(); }, cback: e => { commit(() => { task(e.id).dropped = false; }); carrySheet(); },
+  cmoveall: () => { closeSheet(); commit(() => carry().forEach(t => moveTask(t, today())), { plan: true, undo: '모두 오늘로 옮겼어요.' }); }, cdropall: () => { closeSheet(); commit(() => carry().forEach(t => { t.dropped = true; }), { undo: '못 끝낸 일을 비웠어요.' }); },
+  trimgo: () => { const ids = draft.ids; closeSheet(); commit(() => ids.forEach(id => { const t = task(id); if (t.rid) t.rid = null; moveTask(t, C.addDays(today(), 1)); }), { plan: true, undo: `${ids.length}개를 내일로 옮겼어요.` }); },
+  awcut: () => { const a = S.active, at = a.runFrom + draft.val * MIN; pause(at); closeSheet(); toast(`${C.clockText(at)}까지만 남겼어요.`); },
+  aistep: e => { const t = $('#ain'); if (t && draft.kind === 'ai') draft.text = t.value; if (draft.kind !== 'ai') draft = { kind: 'ai', from: today(), to: today(), range: 'today', text: lastAi }; draft.step = +e.v; drawAi(); },
+  aicopy: async () => { const ok = await copy(aiText()); toast(ok ? '복사했어요. AI에게 붙여넣고 답을 받아 오세요.' : '복사가 막혀 있어요. 미리 보기에서 직접 선택해 복사해 주세요.'); if (ok) step2(); },
+  aishare: async () => { try { await navigator.share({ text: aiText() }); step2(); } catch (e) { if (e.name !== 'AbortError') A.aicopy(); } },
+  aipaste: async () => { try { const t = await navigator.clipboard.readText(); if (!t.trim()) return toast('복사해 둔 글이 없어요.'); if ($('#ain')) $('#ain').value = t; } catch (e) { if ($('#ain')) $('#ain').focus(); toast('칸을 길게 눌러 붙여넣어 주세요.'); } },
+  airead: () => { lastAi = $('#ain').value; readPlan(lastAi); },
+  iday: (e, b) => { const i = b.nextElementSibling; b.hidden = true; i.hidden = false; try { i.showPicker(); } catch (x) { i.focus(); } },
+  iflip: (e, b) => { const x = draft[b.dataset.g][+b.dataset.i]; x.on = !x.on; drawImp(); }, ireplace: () => { draft.replace = !draft.replace; drawImp(); }, igo: importGo,
+  review: () => promptSheet('AI에게 돌아보기 부탁하기', C.reviewPrompt(S, now()), '지난 7일 기록을 글로 만들었어요. AI가 계획과 실제가 어긋난 이유를 짚고, 바꿀 것 2가지를 할 일로 적어 줘요. 그 답을 다시 붙여넣으면 체크리스트에 들어가요.'), pcopy: async () => { const ok = await copy(draft.text); if (ok) toPaste(); toast(ok ? '복사했어요. AI에게 붙여넣고 답을 받아 오세요.' : '복사가 막혀 있어요. 글을 직접 선택해 복사해 주세요.'); }, pshare: () => navigator.share({ text: draft.text }).then(toPaste, () => {}),
+  next: e => { planKey = e.v; goTab('plan'); }, nag: () => { S.settings.nagged = today(); A.export(); save(); },
+  pday: e => { planKey = e.v; render(); }, rec: e => { rec = e.v; render(); }, recday: e => { rec = 'day'; recKey = e.v; render(); scrollTo(0, 0); }, bar: e => { barSel = barSel === e.v ? null : e.v; render(); },
+  rnav: e => { if (e.v.endsWith('m')) { const s = e.v[0] === '-' ? -1 : 1, [y, m] = recKey.split('-').map(Number); recKey = C.keyOf(new Date(y, m - 1 + s, 1, 12)); if (recKey.slice(0, 7) === today().slice(0, 7)) recKey = today(); } else { recKey = C.addDays(recKey, +e.v); if (recKey > today()) recKey = today(); } render(); },
+  dday: e => ddaySheet(S.ddays.find(x => x.id === e.id)), fixed: e => fixedSheet(S.fixed.find(x => x.id === e.id)), routine: e => routineSheet(S.routines.find(x => x.id === e.id)), subject: e => subjectSheet(S.subjects.find(x => x.id === e.id)), sess: (e, b) => sessSheet(S.sessions.find(x => x.id === e.id), b.dataset.day),
+  suneung: () => { $('#n1').value = '수능'; $('#n2').value = '2027-11-18'; },
+  ddsave: () => { const name = val('n1'), date = val('n2'); if (!name || !date) return toast('이름과 날짜를 모두 적어 주세요.'); const id = draft.id; commit(() => { if (id) Object.assign(S.ddays.find(x => x.id === id), { name, date }); else S.ddays.push({ id: C.uid(), name, date }); }); closeSheet(); },
+  fsave: () => { const name = val('n1') || '일정', start = val('n2'), end = val('n3'), d = draft; const date = d.once === 'once' ? val('n4') : null; if (d.once === 'once' ? !date : !d.days.length) return toast(d.once === 'once' ? '날짜를 골라 주세요.' : '요일을 하나 이상 골라 주세요.'); if (!T5.test(start) || !T5.test(end) || start === end) return toast('시작과 끝 시각을 확인해 주세요.'); commit(() => { const v = { name, start, end, date, days: date ? [] : d.days.sort() }; if (d.id) Object.assign(S.fixed.find(x => x.id === d.id), v); else S.fixed.push({ id: C.uid(), ...v }); }, { plan: true }); closeSheet(); },
+  rsave: () => { const title = val('n1'), d = draft, est = Math.min(900, Math.round(+val('n2'))) || null; if (!title) return toast('무엇을 할지 적어 주세요.'); if (!d.days.length) return toast('요일을 하나 이상 골라 주세요.'); commit(() => { const q = C.quick(title, ctx()), v = { title, days: d.days.sort(), subjectId: d.subjectId || (q.subject && (C.matchSubject(q.subject, S.subjects) || {}).id) || null, est, amount: q.amount || null, unit: q.unit || null }; if (d.id) { Object.assign(S.routines.find(x => x.id === d.id), v); S.tasks.forEach(t => { if (t.rid === d.id && !t.done && t.date === today()) Object.assign(t, { title: v.title, subjectId: v.subjectId, est: v.est, amount: v.amount, unit: v.unit }); }); } else S.routines.push({ id: C.uid(), ...v }); ensureRoutines(); }, { plan: true }); closeSheet(); },
+  rm: (e, b) => { const g = b.dataset.g, id = draft.id; closeSheet(); commit(() => { S[g] = S[g].filter(x => x.id !== id); if (g === 'routines') S.tasks = S.tasks.filter(t => t.rid !== id || t.done || t.date !== today() || (S.active && S.active.taskId === t.id)); }, { plan: true, undo: '지웠어요.' }); },
+  color: (e) => { draft.color = +e.v; $$('#sheet [data-a=color]').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === e.v)); },
+  subsave: () => { const name = val('n1'), d = draft; if (!name) return toast('과목 이름을 적어 주세요.'); if (S.subjects.some(s => s.name === name && s.id !== d.id)) return toast('같은 이름의 과목이 있어요.'); commit(() => { if (d.id) Object.assign(S.subjects.find(x => x.id === d.id), { name, color: d.color }); else S.subjects.push({ id: C.uid(), name, color: d.color }); }); closeSheet(); },
+  subdel: () => { const id = draft.id; if (S.active && S.active.subjectId === id) return toast('측정 중인 과목이에요. 먼저 측정을 끝내 주세요.'); closeSheet(); commit(() => { S.gone = (S.gone || []).concat(S.subjects.filter(x => x.id === id)); S.subjects = S.subjects.filter(x => x.id !== id); }, { undo: '과목을 지웠어요.' }); },
+  sesssave: () => {
+    const d = draft, a = val('n2'), b = val('n3'), h = S.settings.startHour; if (!T5.test(a) || !T5.test(b)) return toast('시작과 끝 시각을 적어 주세요.');
+    let s = a === d.hs ? d.s0 : C.atMs(d.day, a, h), e = b === d.he ? d.e0 : C.atMs(d.day, b, h); if (e <= s) return toast('끝 시각이 시작보다 늦어야 해요.'); if (e > now()) return toast('아직 오지 않은 시각이에요.');
+    if (C.clip(C.live(S, now()).filter(x => x.id !== d.id), s + 60000, e - 60000).length) return toast('다른 기록과 시간이 겹쳐요.');
+    if (!d.subjectId) return toast('과목을 골라 주세요.'); const t = $('#n1') ? $('#n1').value || null : d.id ? S.sessions.find(x => x.id === d.id).taskId : null; commit(() => { if (d.id) Object.assign(S.sessions.find(x => x.id === d.id), { s, e, subjectId: d.subjectId, taskId: t }); else S.sessions.push({ id: C.uid(), run: C.uid(), s, e, subjectId: d.subjectId, taskId: t, manual: true }); }); closeSheet(); },
+  sessdel: () => { const id = draft.id; closeSheet(); commit(() => { S.sessions = S.sessions.filter(x => x.id !== id); }, { undo: '기록을 지웠어요.' }); },
+  wsave: () => { const b = val('n1'), g = val('n2'); if (T5.test(b)) S.settings.bed = b; if (T5.test(g)) S.settings.begin = g; if (draft.sn) S.ddays.push({ id: C.uid(), name: '수능', date: '2027-11-18' }); S.onboarded = true; save(); closeSheet(); },
+  install: installSheet, update: () => { if (newSw) newSw.postMessage('update'); },
+  export: async () => { const k = today(); if (await deliver(new Blob([JSON.stringify(S)], { type: 'application/json' }), `몇시끝_${k}.json`)) { S.settings.exported = k; save(); render(); } }, import: () => $('#file').click(),
+  wipe: () => ask('기록 모두 지우기', '할 일, 측정 기록, 설정이 모두 사라지고 되돌릴 수 없어요. 먼저 파일로 내보내 두는 걸 권해요.', '모두 지우기', async () => { S = C.fresh(); S.onboarded = true; clearTimeout(mirrorT); const ks = await kv('readonly', s => s.getAllKeys()).catch(() => []); for (const k of ks || []) await kvDel(k); save(); afterTimer(); toast('모두 지웠어요.'); render(); }),
+  askyes: () => { const f = draft.fn; closeSheet(); f(); }, card: () => shareCard(recKey), cardsave: () => { const k = draft.k; draft.c.toBlob(b => deliver(b, `몇시끝_${k}.png`)); }
+};
+let lastAi = '';
+const toPaste = () => { const f = $('#sheet[open] .shfoot'); if (f && draft && draft.kind === 'prompt') f.innerHTML = '<button class="btn ghost" data-a="pcopy">다시 복사</button><button class="btn" data-a="topaste">AI 답 붙여넣기</button>'; };
+const step2 = () => { if (draft && draft.from) ls.set('mysi.from', today() + '|' + draft.from); if (draft && draft.kind === 'ai') { draft.step = 2; drawAi(); } };
+document.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (!b || b.disabled || (dragged && Date.now() - dragged < 300)) return; const f = A[b.dataset.a]; if (f) { if (b.tagName !== 'A') e.preventDefault(); f({ id: b.dataset.id, v: b.dataset.v }, b); } });
+$('#sheet').addEventListener('input', e => {
+  syncTask(e); const d = draft, t = e.target; if (!d) return;
+  if (t.id === 'aw1') { wish = t.value; promptPv(); }
+  if (t.id === 'aw') { d.val = +t.value; drawAway(); }
+  if (t.dataset.mk && d.kind === 'mock') {
+    const v = d.sc[t.dataset.id], k = t.dataset.mk, nm = subj(t.dataset.id).name; if (k === 'weak') v.weak = t.value; else if (t.value === '') delete v[k]; else v[k] = +t.value;
+    if (k === 'raw' && C.ABS[nm]) { const g = $(`#sheet [data-mk=grade][data-id="${t.dataset.id}"]`); if (v.raw == null) delete v.grade; else v.grade = C.absGrade(nm, v.raw); if (g) g.value = v.grade ?? ''; }
+    const b = $(`#sheet .mw[data-id="${t.dataset.id}"]`); if (b && k !== 'weak') b.hidden = !['raw', 'std', 'pct', 'grade'].some(x => v[x] != null) && !C.whyText(v) && !v.weak;
+  }
+  if (t.dataset.imp) { const x = d.tasks[+t.dataset.i], k = t.dataset.imp; x[k] = k === 'est' ? Math.min(900, Math.max(0, +t.value)) || null : t.value; const n = $(`#sheet [data-end="${x.date}"]`); if (n) n.innerHTML = endNote(x.date); }
+});
+$('#sheet').addEventListener('change', e => { const d = draft; if (d && d.kind === 'imp' && e.target.dataset.iday && e.target.value >= today()) { const a = e.target.dataset.iday; d.tasks.forEach(t => { if (t.date === a) { t.date = e.target.value; if (t.past) { t.past = false; t.on = true; } } }); d.fixed.forEach(t => { if (t.date === a) t.date = e.target.value; }); d.tasks.sort((x, y) => x.date < y.date ? -1 : x.date > y.date ? 1 : 0); return drawImp(); } if (d && d.kind === 'sess' && e.target.id === 'n1') { const t = task(e.target.value); if (t && t.subjectId) { d.subjectId = t.subjectId; marks(); } } if (d && d.kind === 'ai' && e.target.value) { if (e.target.id === 'af') { d.from = e.target.value; if (d.to < d.from) d.to = d.from; drawAi(); } if (e.target.id === 'at') { d.to = e.target.value < d.from ? d.from : e.target.value; drawAi(); } } });
+document.addEventListener('submit', e => { e.preventDefault(); if (e.target.id === 'tf') saveTask(); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.isComposing && e.target.id === 'tt') { e.preventDefault(); saveTask(); }
+  if (e.key === 'Enter' && !e.isComposing && e.target.matches && e.target.matches('#sheet input') && e.target.id !== 'tt' && !e.target.dataset.imp) { const b = $$('#sheet .shfoot .btn').pop(); if (b) { e.preventDefault(); b.click(); } }
+  if (e.key === ' ' && $('#focus').open && !$('#sheet').open) { e.preventDefault(); S.active.runFrom ? pause() : resume(); }
+});
+$('#view').addEventListener('change', async e => {
+  if (e.target.dataset.goal) { const id = e.target.dataset.goal, v = +e.target.value; return commit(() => { if (v) S.goals[id] = v; else delete S.goals[id]; }); }
+  const k = e.target.dataset.set; if (!k) return; let v = e.target.type === 'checkbox' ? e.target.checked : e.target.value; const s = S.settings;
+  if ((k === 'bed' || k === 'begin') && !T5.test(v)) return render(true);
+  if (k === 'notify' && v) { let p = 'denied'; try { p = await Notification.requestPermission(); } catch (e) {} if (p !== 'granted') { v = false; toast('알림이 막혀 있어요. 휴대폰 설정에서 이 앱의 알림을 켜 주세요.'); } }
+  commit(() => { if (k === 'br') [s.work, s.rest] = v === '0-0' ? [50, 0] : v.split('-').map(Number); else if (k === 'pomo') s.pomo = v.split('-').map(Number); else if (k === 'startHour') s.startHour = +v; else s[k] = v; }, { plan: true });
+  if (k === 'theme') theme(); if (k === 'notify') notifyTimer(); render(true);
+});
+$('#file').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return; let s = null; try { s = C.normalize(JSON.parse(await f.text())); } catch (x) {}
+  if (!s) return toast('몇시끝에서 내보낸 파일이 아니에요.');
+  ask('파일 불러오기', `할 일 ${s.tasks.length}개와 측정 기록 ${s.sessions.length}개가 들어 있어요. 지금 이 기기에 있는 내용은 이 파일로 바뀌어요.`, '불러오기', () => { const prev = JSON.stringify(S); S = s; S.active = null; S.onboarded = true; save(); theme(); afterTimer(); render(true); toast('불러왔어요.', '되돌리기', () => { S = C.normalize(JSON.parse(prev)); save(); theme(); render(true); }); });
+});
+
+/* 순서 끌어서 바꾸기 */
+let dragged = 0;
+$('#view').addEventListener('pointerdown', e => {
+  const g = e.target.closest('[data-grip]'); if (!g) return; e.preventDefault();
+  const li = g.closest('.task'), ul = li.parentNode; let y0 = e.clientY; li.classList.add('drag'); dragging = true; try { g.setPointerCapture(e.pointerId); } catch (x) {}
+  const mv = ev => { let dy = ev.clientY - y0; const p = li.previousElementSibling, n = li.nextElementSibling; if (p && dy < -p.offsetHeight / 2) { const h = p.offsetHeight; ul.insertBefore(li, p); y0 -= h; buzz(6); } else if (n && dy > n.offsetHeight / 2) { const h = n.offsetHeight; ul.insertBefore(n, li); y0 += h; buzz(6); } dy = ev.clientY - y0; li.style.transform = `translateY(${dy}px)`; const at = scrollY; if (ev.clientY > innerHeight - 100) scrollBy(0, 8); else if (ev.clientY < 70) scrollBy(0, -8); y0 -= scrollY - at; };
+  const up = () => { g.removeEventListener('pointermove', mv); g.removeEventListener('pointerup', up); g.removeEventListener('pointercancel', up); dragging = false; dragged = Date.now(); const ids = $$('.task', ul).map(x => x.dataset.id); lastHtml = ''; commit(() => { const all = C.tasksOn(S, today()).map(t => t.id); let n = 0; renumber(all.map(id => ids.includes(id) ? ids[n++] : id)); }, { plan: true }); };
+  g.addEventListener('pointermove', mv); g.addEventListener('pointerup', up); g.addEventListener('pointercancel', up);
+});
+let dragging = false;
+
+/* ================= 시작 ================= */
+function theme() { const t = S.settings.theme, r = document.documentElement; if (t === 'auto') delete r.dataset.theme; else r.dataset.theme = t; const m = $('meta[name=theme-color]'); if (m) m.content = getComputedStyle(r).getPropertyValue('--paper').trim(); }
+const seen = () => ls.set('mysi.seen', String(now()));
+function backAgain() { // 앱으로 돌아왔을 때
+  const last = +ls.get('mysi.seen') || now(), a = S.active;
+  reconcile();
+  if (a && S.active && S.active.runFrom && a.mode.type !== 'pomo' && now() - Math.max(last, a.runFrom) > 100 * MIN && !$('#sheet').open) awaySheet(Math.max(last, a.runFrom + MIN));
+  seen(); render(); wake();
+}
+let lastBeat = Date.now(), beat = 0, dayNow = '';
+function loop() {
+  if (document.visibilityState !== 'visible') { reconcile(); return; }
+  reconcile(); tick(); const k = today();
+  if (dayNow !== k) { dayNow = k; const a = S.active, t = a && task(a.taskId); if (t && !t.done && t.date < k) { t.date = k; t.o = 0; } if (a && !day(k).started) { day(k).started = now(); const f = C.forecast(S, k, now()); day(k).base = f.empty ? null : f.end; } save(); if (tab === 'today') lastHtml = ''; }
+  const gap = now() - lastBeat > 5000; lastBeat = now(); if (gap && !dragging && !$('#sheet').open) render();
+  if (++beat % 10 === 0) { seen(); if (!dragging && !$('#sheet').open && !$('#focus').open && (tab === 'today' || tab === 'plan') && !(document.activeElement && /INPUT|SELECT/.test(document.activeElement.tagName))) render(); }
+}
+async function go(where) {
+  if (where === 'add') taskSheet({}); else if (where === 'ai') aiSheet(1);
+  else if (where === 'focus') { if (S.active) openFocus(); } else if (where === 'finish') { if (S.active) finish(); }
+  else if (where === 'start') { if (S.active) { resume(); openFocus(); } else { const f = C.forecast(S, today(), now()); if (f.segs[0]) start({ taskId: f.segs[0].id }); else taskSheet({}); } }
+  else if (where === 'shared') { const t = await kvGet('share'); await kvDel('share'); draft = { kind: 'ai', from: today(), to: today(), range: 'today' }; lastAi = t || ''; readPlan(lastAi); }
+}
+function serviceWorker() {
+  if (window.DEMO || !('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
+  swReg = navigator.serviceWorker.register('sw.js').then(r => {
+    const wait = w => { if (w && navigator.serviceWorker.controller) { newSw = w; toast('새 버전이 준비됐어요.', '바꾸기', A.update); if (tab === 'set') render(); } };
+    if (r.waiting) wait(r.waiting);
+    r.addEventListener('updatefound', () => { const w = r.installing; w && w.addEventListener('statechange', () => { if (w.state === 'installed') wait(w); }); });
+    return navigator.serviceWorker.ready;
+  }).catch(() => null);
+  let had = !!navigator.serviceWorker.controller; navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && newSw) location.reload(); had = true; });
+  navigator.serviceWorker.addEventListener('message', e => { if (e.data === 'cmds') readCmds(); else if (e.data === 'finish') { if (S.active) finish(); } else if (e.data === 'focus' && S.active) openFocus(); });
+}
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; if (tab === 'set') render(); });
+addEventListener('storage', e => { if (e.key === KEY && e.newValue) { try { const s = C.normalize(JSON.parse(e.newValue)); if (s) { S = s; render(); } } catch (x) {} } });
+document.addEventListener('visibilitychange', async () => { if (document.visibilityState === 'hidden') { seen(); return; } await readCmds(); backAgain(); });
+
+(async () => {
+  S = await load(); theme(); serviceWorker(); await readCmds(); dayNow = today(); render(); backAgain(); setInterval(loop, 1000);
+  const w = new URLSearchParams(location.search).get('go'); if (w) { try { history.replaceState(null, '', location.pathname); } catch (e) {} }
+  if (!S.onboarded && !w) welcome(); else if (w) { S.onboarded = true; go(w); }
+  matchMedia('(prefers-color-scheme:dark)').addEventListener('change', theme);
+})();
+})();

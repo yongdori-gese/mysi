@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>몇시끝</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="description" content="지금 이대로면 오늘 할 일이 몇 시에 끝나는지 알려 주는 공부 타이머">
+<meta name="theme-color" content="#ffffff">
+<meta name="robots" content="noindex">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="preload" href="fonts/digits.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="app.css">
+<script>try{var t=JSON.parse(localStorage.getItem('mysi.state')||'{}').settings;if(t&&t.theme!=='auto')document.documentElement.dataset.theme=t.theme}catch(e){}</script>
+</head>
+<body>
+<div id="app">
+  <main id="view" tabindex="-1"></main>
+  <div id="dock" hidden></div>
+  <nav id="nav" aria-label="메뉴"></nav>
+</div>
+<dialog id="focus" aria-label="측정 화면"></dialog>
+<dialog id="sheet"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<input type="file" id="file" accept="application/json,.json" hidden>
+<noscript>이 앱은 자바스크립트가 켜져 있어야 움직여요.</noscript>
+<script src="core.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
