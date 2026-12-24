@@ -1,10 +1,14 @@
 /* 몇시끝 — 오프라인 저장, 공유받기, 알림 버튼 */
-const VERSION = 'v5';
+const VERSION = 'v6';
 const CACHE = 'mysi-' + VERSION;
-const FILES = ['./', './index.html', './app.css', './core.js', './app.js', './manifest.webmanifest', './fonts/suit.woff2', './fonts/digits.woff2', './fonts/roman.woff2', './icons/icon-192.png', './icons/icon-512.png', './icons/badge.png'];
+/* 앱이 도는 데 꼭 있어야 하는 파일과, 하나쯤 늦게 받아도 되는 파일 */
+const CORE = ['./', './index.html', './app.css', './core.js', './app.js', './manifest.webmanifest'];
+const EXTRA = ['./fonts/suit.woff2', './fonts/digits.woff2', './fonts/roman.woff2', './icons/icon-192.png', './icons/icon-512.png', './icons/badge.png'];
+const late = new Set(EXTRA.map(f => new URL(f, self.location).pathname));
+const fresh = f => new Request(f, { cache: 'reload' });
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))));
+  e.waitUntil(caches.open(CACHE).then(async c => { await c.addAll(CORE.map(fresh)); await Promise.allSettled(EXTRA.map(f => c.add(fresh(f)))); }));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('mysi-') && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
@@ -46,7 +50,10 @@ self.addEventListener('fetch', e => {
   e.respondWith((async () => {
     const c = await caches.open(CACHE);
     const hit = await c.match(e.request.mode === 'navigate' ? './index.html' : e.request, { ignoreSearch: true });
-    return hit || fetch(e.request);
+    if (hit) return hit;
+    const res = await fetch(e.request);
+    if (res.ok && late.has(url.pathname)) { try { await c.put(url.pathname, res.clone()); } catch (err) { /* 저장 공간이 없으면 그냥 보여 준다 */ } }
+    return res;
   })());
 });
 

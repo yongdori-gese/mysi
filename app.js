@@ -5,7 +5,7 @@ const C = window.Core, MIN = C.MIN;
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const now = () => Date.now();
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 
 /* ================= 저장 ================= */
 const KEY = 'mysi.state';
