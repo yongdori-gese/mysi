@@ -12,7 +12,7 @@
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="preload" href="fonts/digits.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="app.css">
-<script>try{var t=JSON.parse(localStorage.getItem('mysi.state')||'{}').settings;if(t&&t.theme!=='auto')document.documentElement.dataset.theme=t.theme}catch(e){}</script>
+<script>try{var t=JSON.parse(localStorage.getItem('mysi.state')||'{}').settings;if(t){var r=document.documentElement.dataset;if(t.theme&&t.theme!=='auto')r.theme=t.theme;if(t.hue)r.hue=t.hue}}catch(e){}</script>
 </head>
 <body>
 <div id="app">
