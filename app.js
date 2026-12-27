@@ -928,6 +928,8 @@ function dropToday(id) { const k = today(), n = now(), d = day(k); S.tasks = S.t
 function addSubject(name) { const used = S.subjects.map(s => s.color), c = [0, 1, 2, 3, 4, 5, 6, 7].find(x => !used.includes(x)), s = { id: C.uid(), name: name.slice(0, 20), color: c == null ? S.subjects.length % 8 : c }; S.subjects.push(s); return s; }
 const subId = n => { if (!n) return null; const s = C.matchSubject(n, S.subjects); return (s || addSubject(n)).id; };
 function importGo() {
+  const miss = draft.items.findIndex(x => x.on && x.name.trim() && !x.days.length); // 요일을 안 고른 것이 조용히 빠지지 않게
+  if (miss >= 0) { const g = $$('#sheet .wdays')[miss]; g.scrollIntoView({ block: 'center' }); $('button', g).focus({ preventScroll: true }); return toast(`요일을 안 고른 것이 ${draft.items.filter(x => x.on && !x.days.length).length}개 있어요. 요일을 고르거나 체크를 풀어 주세요.`); }
   saved(); const d = draft, items = d.items.filter(ready), n = items.length + [...d.ddays, ...d.fixed, ...d.mocks].filter(x => x.on).length, w = C.dowOf(today());
   commit(() => {
     if (items.length) {
