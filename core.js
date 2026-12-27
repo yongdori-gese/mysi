@@ -1055,7 +1055,7 @@
   }
   const planPrompt = (state, now, o = {}) => { const from = o.from || addDays(dayKey(now, state.settings.startHour), 1), days = o.days || 7, w = (o.wish || '').trim(); return [
     '공부 계획을 앱에 넣을 거야. 네가 정할 것은 공부할 날짜, 과목, 교재, 그날의 학습 범위야. 걸리는 시간은 앱이 직접 재서 배우니까 적지 마. 이 대화에서 이미 정한 계획이 있으면 그대로 옮기고, 없으면 새로 짜 줘.', '', ...span(from, days), ...(w ? ['', '[쓰는 교재와 인강, 목표]', w] : []),
-    '', ...context(state, now).filter(x => !/^- 모의고사 |틀린 이유/.test(x)), ...progressLines(state, now), '', ...planFormat(state.subjects, from), '', PLAN_END].join('\n').replace(/\n{3,}/g, '\n\n'); };
+    '', ...context(state, now).filter(x => !/^- 모의고사 |틀린 이유/.test(x)), ...progressLines(state, now), ...(state.routines.length || state.tasks.some(t => t.range) ? ['', '위에 나온 교재를 쓸 때는 이름을 글자까지 그대로 써. 조금만 달라도 앱이 다른 교재로 봐.'] : []), '', ...planFormat(state.subjects, from), '', PLAN_END].join('\n').replace(/\n{3,}/g, '\n\n'); };
   const fixPrompt = (state, now) => ['방금 준 답을 앱이 읽지 못했어. 내용은 그대로 두고 아래 양식으로만 다시 써 줘. 학습 범위는 하나도 빼지 마. 코드 블록 밖에는 아무 말도 쓰지 마.', '', ...planFormat(state.subjects, addDays(dayKey(now, state.settings.startHour), 1))].join('\n');
   // 부탁한 글까지 통째로 붙여넣었을 때, 부탁한 글을 떼어 낸다. 남는 것이 없으면 null
   const stripAsk = text => { if (!text.includes('[출력 양식]')) return text; const cut = Math.max(...[PLAN_END, LAST].map(x => { const i = text.lastIndexOf(x); return i < 0 ? -1 : i + x.length; })); if (cut < 0) return text; const rest = text.slice(cut).trim(); return rest.length < 4 ? null : rest; };

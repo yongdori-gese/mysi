@@ -449,3 +449,4 @@ a.chip{color:inherit;text-decoration:none}.fz a.chip{color:var(--fg)}
 .pv .ed>input{width:100%;min-height:42px;padding:6px 10px}
 .dgrp>summary::-webkit-details-marker{display:none}.dgrp>summary{list-style:none}.dgrp .fold{display:grid;place-items:center;width:28px;height:28px;margin-left:6px;color:var(--ink2)}.dgrp .fold svg{width:18px;height:18px;transition:transform .15s}.dgrp[open] .fold svg{transform:rotate(180deg)}@media(prefers-reduced-motion:reduce){.dgrp .fold svg{transition:none}}
 .ed.dl>span:first-child .sub{padding-left:0;margin-left:auto}
+.lk{margin-top:14px}.lk .chips{margin-top:0}
