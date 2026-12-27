@@ -1,6 +1,7 @@
 /* 몇시끝 — OMR 답안지에서 가져온 모양: 분홍 인쇄선, 검은 타이밍 마크, 세로로 긴 마킹 칸 */
 @font-face{font-family:Suit;src:url(fonts/suit.woff2) format('woff2');font-weight:100 900;font-display:swap}
 @font-face{font-family:Digits;src:url(fonts/digits.woff2) format('woff2');font-weight:1 1000;font-display:swap}
+@font-face{font-family:Gowun;src:url(fonts/gowun.woff2) format('woff2');font-display:swap}
 @font-face{font-family:Roman;src:url(fonts/roman.woff2) format('woff2');font-weight:100 900;font-display:swap;unicode-range:U+2160-2163}
 
 :root{color-scheme:light;

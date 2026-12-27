@@ -5,7 +5,7 @@ const C = window.Core, MIN = C.MIN;
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const now = () => Date.now();
-const VERSION = '1.9';
+const VERSION = '1.9.1';
 
 /* ================= 저장 ================= */
 const KEY = 'mysi.state';
@@ -144,7 +144,7 @@ function start({ taskId, subjectId }) {
   const m = S.settings.mode || { type: 'free' };
   S.active = { id: C.uid(), taskId: t ? t.id : null, subjectId: t ? t.subjectId : subjectId, runFrom: at, roundMs: 0, round: 1, mode: { ...m }, back };
   const d = day(today());
-  if (t && t.date !== today() && !t.done) { t.date = today(); t.o = maxOrder(t.date) + 1; }
+  if (t && t.date !== today() && !t.done) { leave(t); t.date = today(); t.o = maxOrder(t.date) + 1; }
   if (!d.started) { d.started = at; const f = C.forecast(S, today(), at); d.base = f.empty ? null : f.end; }
   audio(); save(); afterTimer(); render(); openFocus();
   if (was || back) toast(was ? `${subj(S.active.subjectId).name} 측정으로 바꿨어요.${ran >= 1 ? ` 앞에서 잰 ${C.dur(ran)}은 저장했어요.` : ''}` : `${C.dateText(back.date)} 할 일을 오늘로 가져왔어요.`, '되돌리기', () => { S = C.normalize(JSON.parse(prev)); save(); afterTimer(); render(); if ($('#focus').open) drawFocus(); });
@@ -220,7 +220,7 @@ function complete(id) {
   const prev = JSON.stringify(S), a = S.active, back = { date: t.date, o: t.o, did: t.did || 0, didMin: t.didMin == null ? null : t.didMin };
   if (a && a.taskId === id) { const at = now(); if (a.runFrom) back.run = { ...a, roundMs: (a.roundMs || 0) + at - a.runFrom, runFrom: at }; endRun(at); closeFocus(); }
   t.done = now(); t.back = back; if (t.amount) t.did = t.amount;
-  if (t.date !== today()) t.date = today();
+  if (t.date !== today()) { const d = t.done; t.done = null; leave(t); t.done = d; t.date = today(); }
   marking = settling = id; clearTimeout(settleT); settleT = setTimeout(() => { settling = null; if (!dragging) render(); }, 1600); // 줄이 그어지는 걸 보여 준 뒤 아래로 내린다
   buzz(14); save(); render(); marking = null;
   const real = C.spent(S, id, now()), left = C.tasksOn(S, today()).filter(x => !x.done).length;
@@ -884,7 +884,9 @@ ${l.map(t => `<div class="pv" style="display:block;padding:14px 0"><b>${esc(t.ti
 }
 // 정해 둔 시작 시각은 그대로 둔다. 오늘로 가져오는데 이미 지난 시각이면 지운다
 const keepAt = (t, k) => t.at && (k > today() || C.atMs(k, t.at, S.settings.startHour) > now()) ? t.at : null;
+const leave = t => { if (t.date < today() && !t.done) t.was = [...new Set([...(t.was || []), t.date])].slice(-14); };
 function moveTask(t, k) {
+  leave(t);
   const next = t.range ? C.tasksOn(S, k).find(x => x !== t && loose(x) && x.range && bk(x) === bk(t) && !(x.moved && x.date === k && x.from < t.date)) : null, from = t.date; // 어제 못 한 1강은 오늘의 2강보다 먼저
   t.at = keepAt(t, k); t.date = k; t.o = next ? (next.o || 0) - .5 : maxOrder(k) + 1; t.moved = (t.moved || 0) + 1; if (t.range) t.from = from;
 }
@@ -1122,31 +1124,139 @@ function welcome() {
   draft = { kind: 'welcome' };
   sheet('두 가지만 정하고 시작해요', `<p class="sub">나중에 설정에서 바꿀 수 있어요.</p><label class="f"><span>보통 몇 시에 자나요?</span><input type="time" id="n1" value="${S.settings.bed}"></label><label class="f"><span>공부는 보통 몇 시에 시작하나요?</span><input type="time" id="n2" value="${S.settings.begin}"></label><div class="f"><span>D-day</span><div class="chips"><button class="chip" data-a="flip" data-k="sn" aria-pressed="false">2028학년도 수능</button></div></div>${Y && !window.DEMO ? '<button class="link" style="margin-top:18px" data-a="linkscan">다른 기기에서 쓰고 있었다면 연결하기</button>' : ''}`, '<button class="btn" data-a="wsave">시작하기</button>', () => { if (!S.onboarded) { S.onboarded = true; save(); } });
 }
+// 코멘트를 안 적은 날에 들어가는 한 줄. 이름이나 책을 적은 것은 출처가 분명한 것만, 나머지는 속담이거나 이 앱에서 쓴 글이다
+const QUOTES = `아는 사람은 좋아하는 사람만 못하고, 좋아하는 사람은 즐기는 사람만 못하다.|논어
+배우고 때때로 익히면 또한 기쁘지 아니한가.|논어
+아는 것을 안다 하고 모르는 것을 모른다 하는 것, 그것이 아는 것이다.|논어
+옛것을 익혀 새것을 안다.|논어
+산을 쌓다가 흙 한 삼태기를 남기고 멈춰도, 멈춘 것은 나다.|논어
+남이 한 번에 하면 나는 백 번을 하고, 남이 열 번에 하면 나는 천 번을 한다.|중용
+우물을 아홉 길 파고도 샘에 닿지 못하면 버린 우물과 같다.|맹자
+흐르는 물은 웅덩이를 채우지 않고는 나아가지 않는다.|맹자
+날로 새롭고, 나날이 새롭고, 또 날로 새로워져라.|대학
+반걸음이 쌓이지 않으면 천 리에 이를 수 없다.|순자
+작은 물줄기가 모이지 않으면 강과 바다를 이룰 수 없다.|순자
+새기다 멈추면 썩은 나무도 못 자르고, 멈추지 않으면 쇠와 돌도 새긴다.|순자
+푸른색은 쪽에서 나왔지만 쪽보다 더 푸르다.|순자
+천 리 길도 발밑에서 시작된다.|노자
+남을 이기는 사람은 힘이 있고, 자신을 이기는 사람은 강하다.|노자
+아름드리나무도 털끝만 한 싹에서 자란다.|노자
+하루라도 책을 읽지 않으면 입안에 가시가 돋는다.|안중근 유묵
+아직 열두 척의 배가 있습니다.|이순신
+태산이 높다 하되 하늘 아래 뫼이로다.|양사언
+오늘 할 수 있는 일을 내일로 미루지 마라.|벤저민 프랭클린
+잃어버린 시간은 다시 찾을 수 없다.|벤저민 프랭클린
+게으름은 모든 일을 어렵게 하고, 부지런함은 모든 일을 쉽게 한다.|벤저민 프랭클린
+천재는 1퍼센트의 영감과 99퍼센트의 땀이다.|토머스 에디슨
+우연은 준비된 사람만을 돕는다.|루이 파스퇴르
+내가 더 멀리 보았다면 거인들의 어깨 위에 서 있었기 때문이다.|아이작 뉴턴
+시작한 사람은 이미 절반을 해낸 것이다.|호라티우스
+떨어지는 물방울이 돌을 뚫는다.|오비디우스
+기하학에는 왕도가 없다.|유클리드
+천 리 길도 한 걸음부터.|속담
+공든 탑이 무너지랴.|속담
+낙숫물이 댓돌을 뚫는다.|속담
+티끌 모아 태산.|속담
+시작이 반이다.|속담
+첫술에 배부르랴.|속담
+고생 끝에 낙이 온다.|속담
+구슬이 서 말이라도 꿰어야 보배다.|속담
+무쇠도 갈면 바늘 된다.|속담
+우물을 파도 한 우물을 파라.|속담
+쇠뿔도 단김에 빼라.|속담
+하늘은 스스로 돕는 자를 돕는다.|속담
+오늘 넘긴 한 장이 시험장에서 한 문제가 된다.
+어제 못 한 걸 후회할 시간에 오늘 한 문제를 더 풀자.
+하기 싫은 날에도 책을 편 사람이 결국 앞서 있다.
+5분만 하자고 앉으면 한 시간이 지나 있다.
+틀린 문제는 시험 전에 만나서 다행인 문제다.
+오늘 헷갈린 것을 오늘 잡으면 내일이 가볍다.
+속도가 안 나는 날은 방향만 지켜도 된다.
+집중은 타고나는 게 아니라 다시 돌아오는 연습이다.
+휴대폰을 뒤집는 데 1초, 그 1초가 오늘을 바꾼다.
+남들이 쉬는 시간에 편 책이 가장 오래 남는다.
+완벽한 계획 하나보다 끝낸 한 단원이 낫다.
+지금 푸는 이 문제는 시험장에 앉은 나에게 보내는 편지다.
+점수는 느리게 오르다가 어느 날 한꺼번에 오른다.
+모르는 게 나왔다면 오를 자리를 찾은 것이다.
+오늘의 나는 어제의 나하고만 겨룬다.
+졸릴 때 버틴 한 시간이 자신감이 된다.
+책상에 앉기까지가 가장 멀다. 앉았으면 반은 온 것이다.
+외운 것은 잊히지만 다시 외운 것은 남는다.
+불안하면 펜을 들자. 풀고 있을 때는 덜 불안하다.
+한 번 더 본 사람이 한 번 더 맞힌다.
+오늘 할 일을 끝낸 밤은 잠도 달다.
+어려운 문제 앞에 오래 머문 시간은 사라지지 않는다.
+비교할 시간에 한 줄 더 읽자.
+매일 조금씩은 가끔 많이를 이긴다.
+지금 힘든 건 오르막을 걷고 있어서다.
+기분이 좋아서 시작하는 게 아니라, 시작하니 기분이 좋아진다.
+아는 문제를 틀리지 않는 것도 실력이다.
+마지막 10분을 버티는 힘이 등급을 가른다.
+개념을 말로 설명할 수 있으면 그건 내 것이다.
+오답 노트는 약점이 아니라 앞으로 오를 점수의 목록이다.
+내일의 내가 고마워할 일을 오늘 하나 하자.
+다시 보기 싫은 단원이 점수가 가장 많이 숨어 있는 곳이다.
+천천히 가도 괜찮다. 오늘도 갔다면.
+한 문제에 매달린 끈기가 다음 열 문제를 쉽게 만든다.
+시간이 없는 날일수록 가장 중요한 하나부터.
+할 수 있을까 묻는 동안 첫 문제는 이미 풀 수 있다.
+빈칸으로 남긴 하루는 있어도 버려진 하루는 없다. 오늘 채우자.
+쉬는 것도 계획이다. 쉬었으면 다시 앉자.
+지금 편 이 책을 끝까지 넘겨 본 사람은 생각보다 적다.
+실수는 적어 두면 실력이 되고, 넘어가면 버릇이 된다.
+합격한 날의 나는 오늘의 나를 기억할 것이다.
+눈으로 읽은 것은 흐려지고, 손으로 푼 것은 남는다.
+오늘 앉은 자리에서 내년의 내가 정해진다.
+포기하고 싶은 순간은 대개 거의 다 왔을 때 온다.
+크게 달라지는 날은 없다. 달라진 날들이 쌓일 뿐이다.
+공부가 잘되는 날보다 안되는 날을 어떻게 보냈는지가 남는다.
+책을 덮고 떠올려 보자. 떠오르는 만큼이 내 공부다.
+딱 한 단원만 더. 그 한 단원이 차이다.
+아침에 시작한 한 과목이 하루의 기세를 만든다.
+답을 보기 전 3분 더 고민한 사람이 다음에 맞힌다.`.split('\n').map(x => x.split('|'));
+// 날마다 하나씩, 전체를 섞은 순서로. 다 돌기 전에는 같은 것이 다시 안 나오고, 어느 기기에서 봐도 그날은 같다
+function quoteOf(k) {
+  const n = QUOTES.length, day = Math.round(Date.parse(k + 'T00:00:00Z') / 864e5), turn = Math.floor(day / n), ix = QUOTES.map((_, i) => i); let r = (turn * 7919 + 104729) % 2147483647;
+  for (let i = n - 1; i > 0; i--) { r = r * 48271 % 2147483647; const j = r % (i + 1); [ix[i], ix[j]] = [ix[j], ix[i]]; }
+  return QUOTES[ix[day % n]];
+}
 // 하루 기록 이미지: 텐미닛 플래너 한 장
+// 그날의 할 일과 결과. 못 끝내고 다른 날로 옮긴 일도 그날 줄에 남긴다
+function dayRows(k, list) {
+  const used = new Map(); for (const x of list) if (x.taskId) used.set(x.taskId, (used.get(x.taskId) || 0) + (x.e - x.s) / MIN);
+  const on = S.tasks.filter(t => t.date === k), moved = S.tasks.filter(t => t.date !== k && ((t.was || []).includes(k) || (used.get(t.id) || 0) >= 1)).map(t => ({ ...t, date: k, o: 1e6, gone: 1, done: t.done && C.dayKey(t.done, S.settings.startHour) === k ? t.done : null }));
+  return C.tasksOn({ ...S, tasks: [...on, ...moved] }, k).map(t => ({ ...t, mark: t.done ? 'o' : k > today() ? '' : (used.get(t.id) || 0) >= 1 || (!t.gone && t.amount && t.did > 0) ? 'v' : 'x' }));
+}
 function drawPlanner(k) {
-  const W = 1080, H = 1720, c = document.createElement('canvas'), x = c.getContext('2d'), n = now(), list = C.daySessions(S, k, n), cl = C.cells(S, k, n), h0 = S.settings.startHour, d = S.days[k] || {}, INK = '#1d1b1e', SUB = '#77727a', LINE = '#a9a4ab', THIN = '#d9d5da';
+  const W = 1080, H = 1720, c = document.createElement('canvas'), x = c.getContext('2d'), n = now(), list = C.daySessions(S, k, n), cl = C.cells(S, k, n), h0 = S.settings.startHour, d = S.days[k] || {}, INK = '#1d1b1e', SUB = '#625d66', LINE = '#a9a4ab', THIN = '#d9d5da';
   const cs = getComputedStyle(document.documentElement), color = id => cs.getPropertyValue('--c' + subj(id).color).trim() || '#8f868b';
   c.width = W; c.height = H; x.fillStyle = '#fff'; x.fillRect(0, 0, W, H); x.textBaseline = 'alphabetic';
-  const text = (s, px, py, size, w = 600, col = INK, al = 'left', fam = 'Suit') => { x.font = `${w} ${size}px ${fam}`; x.fillStyle = col; x.textAlign = al; x.fillText(s, px, py); }, wide = (s, size, w = 600) => { x.font = `${w} ${size}px Suit`; return x.measureText(s).width; };
+  const text = (s, px, py, size, w = 600, col = INK, al = 'left', fam = 'Gowun, Suit') => { x.font = `${w} ${size}px ${fam}`; x.fillStyle = col; x.textAlign = al; x.fillText(s, px, py); }, wide = (s, size, w = 600) => { x.font = `${w} ${size}px Gowun, Suit`; return x.measureText(s).width; };
   const fit = (s, max, size, w) => { if (wide(s, size, w) <= max) return s; while (s.length > 1 && wide(s + '…', size, w) > max) s = s.slice(0, -1); return s.trimEnd() + '…'; };
   const rule = (x0, x1, y, col = LINE, lw = 2) => { x.fillStyle = col; x.fillRect(x0, y - lw / 2, x1 - x0, lw); }, head = (s, x0, x1, y) => { text(s, x0, y + 7, 20, 700); rule(x0 + wide(s, 20, 700) + 12, x1, y, INK, 2.5); };
-  const wrap = (s, max, size, w, rows) => { const out = []; for (const p of String(s).split('\n')) { let r = ''; for (const ch of p) { if (wide(r + ch, size, w) > max) { out.push(r); r = ch.trim(); } else r += ch; } out.push(r); } if (out.length > rows) { out.length = rows; out[rows - 1] = fit(out[rows - 1] + '…', max, size, w); } return out; };
+  const wrap = (s, max, size, w, rows) => { const out = []; for (const p of String(s).split('\n')) { let r = ''; for (const ch of p) { if (wide(r + ch, size, w) > max) { const i = r.lastIndexOf(' '); if (ch !== ' ' && i > r.length * .4) { out.push(r.slice(0, i)); r = r.slice(i + 1) + ch; } else { out.push(r); r = ch.trim(); } } else r += ch; } out.push(r); } if (out.length > rows) { out.length = rows; out[rows - 1] = fit(out[rows - 1] + '…', max, size, w); } return out; };
   const L0 = 48, L1 = 640, LC = 168, R0 = 680, R1 = 1032;
   // 위쪽 네 칸
   head('YEAR / MONTH / DAY', L0, L1, 90); text(`${k.slice(0, 4)} / ${+k.slice(5, 7)} / ${+k.slice(8)}`, L0, 166, 48, 750); const dw = wide(`${k.slice(0, 4)} / ${+k.slice(5, 7)} / ${+k.slice(8)}`, 48, 750); text(`${C.DOW[C.dowOf(k)]}요일`, L0 + dw + 20, 166, 30, 600, SUB);
   head('D-DAY', R0, R1, 90); const dd = S.ddays.filter(z => z.date >= k).sort((a, b) => !!b.pin - !!a.pin || (a.date < b.date ? -1 : 1))[0]; if (dd) { const g = C.diffDays(k, dd.date), s = g ? 'D-' + g : 'D-day'; text(s, R0, 166, 48, 750); const sw = wide(s, 48, 750); text(fit(dd.name, R1 - R0 - sw - 18, 28, 600), R0 + sw + 18, 166, 28, 600, SUB); }
-  head('COMMENT', L0, L1, 236); wrap(d.say || '', L1 - L0, 32, 600, 2).forEach((s, i) => text(s, L0, 300 + i * 46, 32, 600)); rule(L0, L1, 378);
+  head('COMMENT', L0, L1, 236); if (d.say) wrap(d.say, L1 - L0, 32, 600, 2).forEach((s, i) => text(s, L0, 300 + i * 46, 32, 600));
+  else { const [q, who] = quoteOf(k), one = wide(q, 32, 600) <= L1 - L0, ql = one ? [q] : wrap(q, L1 - L0, 29, 600, 2); ql.forEach((s, i) => text(s, L0, (one ? who ? 306 : 320 : who ? 290 : 298) + i * 39, one ? 32 : 29, 600)); if (who) text(who, L1, one ? 354 : 364, 22, 600, SUB, 'right'); } rule(L0, L1, 378);
   head('TOTAL TIME', R0, R1, 236); text(C.dur(C.sum(list)), R0, 318, 48, 750); rule(R0, R1, 378);
   // 할 일: 과목, 할 일, 체크 칸
-  const TY = 446, TB = 1376, all = C.tasksOn(S, k), max = 24, ts = all.length > max ? all.slice(0, max - 1) : all, rows = Math.max(15, Math.min(max, all.length)), T0 = TY + 14, rh = (TB - T0) / rows, fs = Math.min(27, rh * .5);
+  const TY = 446, TB = 1376, all = dayRows(k, list), max = 24, ts = all.length > max ? all.slice(0, max - 1) : all, rows = Math.max(15, Math.min(max, all.length)), T0 = TY + 14, rh = (TB - T0) / rows, fs = Math.min(27, rh * .5);
   head('TASKS', L0, L1, TY);
   for (let i = 0; i < rows; i++) {
-    const y = T0 + i * rh, m = y + rh / 2, t = ts[i], b = Math.min(28, rh * .56); rule(L0, L1, y + rh, i === rows - 1 ? INK : LINE, i === rows - 1 ? 2.5 : 1.5);
+    const y = T0 + i * rh, m = y + rh / 2, t = ts[i], b = Math.min(34, rh * .66); rule(L0, L1, y + rh, i === rows - 1 ? INK : LINE, i === rows - 1 ? 2.5 : 1.5);
     if (all.length > max && i === rows - 1) { text(`외 ${all.length - ts.length}개`, LC + 14, m + fs * .36, fs, 600, SUB); continue; }
     x.strokeStyle = LINE; x.lineWidth = 2; x.strokeRect(L1 - b - 2, m - b / 2, b, b); if (!t) continue;
     if (i === 0 || (ts[i - 1].subjectId || '') !== (t.subjectId || '')) { x.fillStyle = color(t.subjectId); x.fillRect(L0, m - 9, 8, 18); text(fit(subj(t.subjectId).name, LC - L0 - 24, Math.min(23, fs), 700), L0 + 15, m + Math.min(23, fs) * .36, Math.min(23, fs), 700); }
     const nm = fit(t.title, t.range ? (L1 - LC - b - 36) * .62 : L1 - LC - b - 36, fs, 600); text(nm, LC + 14, m + fs * .36, fs, 600); const nw = wide(nm, fs, 600), r = rangeOf(t); if (r) text(fit(r, L1 - LC - b - 48 - nw, fs * .86, 500), LC + 26 + nw, m + fs * .36, fs * .86, 500, SUB);
-    if (t.done) { x.strokeStyle = INK; x.lineWidth = 4.5; x.lineCap = x.lineJoin = 'round'; const bx = L1 - b - 2; x.beginPath(); x.moveTo(bx + b * .2, m); x.lineTo(bx + b * .43, m + b * .24); x.lineTo(bx + b * .86, m - b * .32); x.stroke(); x.lineCap = 'butt'; }
+    if (t.mark) { // 한 것 동그라미, 하다가 만 것 세모, 못 한 것 엑스
+      const cx = L1 - b / 2 - 2, q = b * .36; x.strokeStyle = INK; x.lineWidth = Math.max(2.5, b * .13); x.lineCap = x.lineJoin = 'round'; x.beginPath();
+      if (t.mark === 'o') x.arc(cx, m, q, 0, 7); else if (t.mark === 'v') { x.moveTo(cx, m - q); x.lineTo(cx + q * 1.02, m + q * .8); x.lineTo(cx - q * 1.02, m + q * .8); x.closePath(); } else { x.moveTo(cx - q * .85, m - q * .85); x.lineTo(cx + q * .85, m + q * .85); x.moveTo(cx + q * .85, m - q * .85); x.lineTo(cx - q * .85, m + q * .85); }
+      x.stroke(); x.lineCap = 'butt'; x.lineJoin = 'miter';
+    }
   }
   x.fillStyle = LINE; x.fillRect(LC, T0, 1.5, TB - T0);
   // 메모
@@ -1166,14 +1276,16 @@ function drawPlanner(k) {
 }
 function shareCard(k) {
   const d = S.days[k] || {}, c = drawPlanner(k);
-  sheet('하루 기록 이미지', `<img id="pimg" src="${c.toDataURL('image/png')}" alt="${C.dateText(k)} 텐미닛 플래너, ${C.dur(C.sum(C.daySessions(S, k, now())))} 공부" style="width:100%;border-radius:6px;border:1px solid var(--line2)"><div class="pnote"><label class="f" style="margin:0"><span>코멘트 (안 적어도 돼요)</span><input type="text" id="psay" maxlength="60" autocomplete="off" value="${esc(d.say || '')}"></label><label class="f" style="margin:0"><span>메모 (안 적어도 돼요)</span><textarea id="pmemo" rows="2" maxlength="120">${esc(d.memo || '')}</textarea></label></div>`, '<button class="btn" data-a="cardsave">저장하거나 공유하기</button>'); draft = { kind: 'card', c, k };
+  sheet('하루 기록 이미지', `<img id="pimg" src="${c.toDataURL('image/png')}" alt="${C.dateText(k)} 텐미닛 플래너, ${C.dur(C.sum(C.daySessions(S, k, now())))} 공부" style="width:100%;border-radius:6px;border:1px solid var(--line2)"><div class="pnote"><label class="f" style="margin:0"><span>코멘트 (안 적으면 오늘의 한 줄이 들어가요)</span><input type="text" id="psay" maxlength="60" autocomplete="off" value="${esc(d.say || '')}"></label><label class="f" style="margin:0"><span>메모 (안 적어도 돼요)</span><textarea id="pmemo" rows="2" maxlength="120">${esc(d.memo || '')}</textarea></label></div>`, '<button class="btn" data-a="cardsave">저장하거나 공유하기</button>'); draft = { kind: 'card', c, k };
+  if (document.fonts && !document.fonts.check('600 30px Gowun', '가')) document.fonts.load('600 30px Gowun', '가A1').then(() => { if (draft && draft.kind === 'card') cardPaint(); }).catch(() => {}); // 글씨체가 늦게 오면 다시 그린다
 }
 let cardT;
 function cardNote(e) { // 적는 대로 그림에 옮긴다
   if (!draft || draft.kind !== 'card' || !['psay', 'pmemo'].includes(e.target.id)) return; const D = day(draft.k), f = e.target.id === 'psay' ? 'say' : 'memo', v = e.target.value.trim(); if (v) D[f] = v; else delete D[f];
   clearTimeout(cardT); cardT = setTimeout(cardDraw, 250);
 }
-function cardDraw() { clearTimeout(cardT); cardT = 0; save(); if (!draft || draft.kind !== 'card') return; draft.c = drawPlanner(draft.k); const i = $('#pimg'); if (i) i.src = draft.c.toDataURL('image/png'); }
+const cardPaint = () => { draft.c = drawPlanner(draft.k); const i = $('#pimg'); if (i) i.src = draft.c.toDataURL('image/png'); };
+function cardDraw() { clearTimeout(cardT); cardT = 0; save(); if (draft && draft.kind === 'card') cardPaint(); }
 $('#sheet').addEventListener('input', cardNote);
 async function deliver(blob, name) {
   if (!blob) { toast('파일을 만들지 못했어요. 다시 눌러 주세요.'); return false; }

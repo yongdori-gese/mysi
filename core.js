@@ -97,6 +97,7 @@
       t.title = text(t.title, 300); t.range = text(t.range, 300).trim(); if (!t.range) delete t.range; if (t.at && !okHm(t.at)) t.at = null; if (t.unit != null) t.unit = text(t.unit, 8); if (t.link != null) t.link = text(t.link, 2000);
       nums(refs(t, 'subjectId', 'rid'), { est: EST, amount: CNT, did: CNT, step: CNT, didMin: [0, 1e6], done: [1, MAX], moved: CNT, o: [-MAX, MAX] }); if (t.amount && !t.unit) t.unit = '개'; if (t.auto != null && !(t.est && (t.auto === 1 || t.auto === 2))) delete t.auto; // 1: 지난 기록으로 어림, 2: 처음이라 한 시간
       if (t.back) { const b = t.back; t.back = isObj(b) && okDay(b.date) ? { date: b.date, ...nums({ o: b.o, did: b.did, didMin: b.didMin }, { o: [-MAX, MAX], did: CNT, didMin: [0, 1e6] }), ...(b.run ? { run: cleanRun(b.run) } : {}) } : null; if (t.back) t.back.did = t.back.did || 0; }
+      if (t.was) { t.was = Array.isArray(t.was) ? t.was.filter(okDay).slice(-14) : []; if (!t.was.length) delete t.was; }
       return t;
     });
     const runs = [];

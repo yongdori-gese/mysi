@@ -1,9 +1,9 @@
 /* 몇시끝 — 오프라인 저장, 공유받기, 알림 버튼 */
-const VERSION = 'v19';
+const VERSION = 'v20';
 const CACHE = 'mysi-' + VERSION;
 /* 앱이 도는 데 꼭 있어야 하는 파일과, 하나쯤 늦게 받아도 되는 파일 */
 const CORE = ['./', './index.html', './app.css', './core.js', './sync.js', './app.js', './manifest.webmanifest'];
-const EXTRA = ['./fonts/suit.woff2', './fonts/digits.woff2', './fonts/roman.woff2', './icons/icon-192.png', './icons/icon-512.png', './icons/badge.png'];
+const EXTRA = ['./fonts/suit.woff2', './fonts/digits.woff2', './fonts/roman.woff2', './fonts/gowun.woff2', './icons/icon-192.png', './icons/icon-512.png', './icons/badge.png'];
 const late = new Set(EXTRA.map(f => new URL(f, self.location).pathname));
 const fresh = f => new Request(f, { cache: 'reload' });
 
