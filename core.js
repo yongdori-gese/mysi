@@ -45,7 +45,7 @@
     return {
       v: 1, onboarded: false,
       settings: { startHour: 4, begin: '09:00', bed: '00:30', work: 50, rest: 10, restAuto: true, pomo: [25, 5], theme: 'auto', hue: 'pink', sound: true, vibrate: true, notify: false, link: '' },
-      subjects: [['국어', 0], ['수학', 1], ['영어', 2], ['통합사회', 3], ['통합과학', 4], ['한국사', 5]].map(([name, color]) => ({ id: uid(), name, color })),
+      subjects: [['국어', 0], ['수학', 1], ['영어', 2], ['통합과학', 4], ['통합사회', 3], ['한국사', 5]].map(([name, color]) => ({ id: uid(), name, color })),
       tasks: [], sessions: [], routines: [], fixed: [], ddays: [], mocks: [], goals: {}, days: {}, active: null
     };
   }
@@ -80,9 +80,12 @@
     if (a.back) a.back = isObj(a.back) && okDay(a.back.date) ? { date: a.back.date, o: num(a.back.o, -MAX, MAX) || 0 } : null;
     return a;
   }
+  // 과목은 어디서나 이 순서로 보인다. 직접 만든 과목은 그 뒤에 만든 순서대로
+  const ORDER = ['국어', '수학', '영어', '통합과학', '통합사회', '한국사'], rank = x => { const i = ORDER.indexOf(String(x.name).replace(/\s/g, '')); return i < 0 ? ORDER.length : i; };
+  const bySubjectOrder = l => l.map((x, i) => [x, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(x => x[0]);
   function clean(s) {
     const d = fresh(), g = s.settings, dg = d.settings, subject = (x, i) => { x.name = text(x.name, 40); x.color = Number.isInteger(x.color) && x.color >= 0 && x.color <= 7 ? x.color : i % 8; return x; };
-    let i = 0; s.subjects = list(s.subjects, x => okId(x.id) && text(x.name, 40).trim(), x => subject(x, i++)); if (!s.subjects.length) s.subjects = d.subjects;
+    let i = 0; s.subjects = list(s.subjects, x => okId(x.id) && text(x.name, 40).trim(), x => subject(x, i++)); if (!s.subjects.length) s.subjects = d.subjects; s.subjects = bySubjectOrder(s.subjects);
     if (s.gone) s.gone = list(s.gone, x => okId(x.id) && text(x.name, 40).trim(), x => subject(x, i++));
     for (const k of ['begin', 'bed']) if (!okHm(g[k])) g[k] = dg[k];
     const pick = (k, lo, hi) => { const v = num(g[k], lo, hi); g[k] = v == null ? dg[k] : Math.round(v); }; pick('startHour', 0, 12); pick('work', 5, 600); pick('rest', 0, 240);
@@ -114,7 +117,7 @@
       m.scores = sc; return m;
     });
     s.goals = isObj(s.goals) ? Object.fromEntries(Object.entries(s.goals).filter(([k, v]) => okId(k) && num(v, 1, 9))) : {};
-    s.days = isObj(s.days) ? Object.fromEntries(Object.entries(s.days).filter(([k, v]) => okDay(k) && isObj(v)).map(([k, v]) => { v = nums({ ...v }, { started: [1, MAX], base: [1, MAX] }); if (v.routines) v.routines = Array.isArray(v.routines) ? v.routines.filter(okId) : []; return [k, v]; })) : {};
+    s.days = isObj(s.days) ? Object.fromEntries(Object.entries(s.days).filter(([k, v]) => okDay(k) && isObj(v)).map(([k, v]) => { v = nums({ ...v }, { started: [1, MAX], base: [1, MAX] }); for (const f of ['say', 'memo']) { v[f] = text(v[f], 300); if (!v[f]) delete v[f]; } if (v.routines) v.routines = Array.isArray(v.routines) ? v.routines.filter(okId) : []; return [k, v]; })) : {};
     s.active = cleanRun(s.active);
     if (isObj(s.turn) && num(s.turn.at, 1, MAX)) s.turn = { at: +s.turn.at, dev: okId(s.turn.dev) ? s.turn.dev : '', name: text(s.turn.name, 10) }; else delete s.turn;
     if (s.link != null && !okId(s.link)) delete s.link;
@@ -287,11 +290,12 @@
     }).sort((a, b) => a.s - b.s);
   }
   const byOrder = (a, b) => (a.o || 0) - (b.o || 0);
-  // 화면에서 과목별로 묶어 보여 주므로, 끝나는 시각도 같은 순서로 계산한다. 과목 순서는 맨 앞 할 일을 따른다.
+  // 화면에서 과목별로 묶어 보여 주므로, 끝나는 시각도 같은 순서로 계산한다. 과목 순서는 늘 같다.
   function groupsOn(state, key) {
     const m = new Map();
     for (const t of state.tasks.filter(t => t.date === key).sort(byOrder)) { const g = t.subjectId || ''; if (!m.has(g)) m.set(g, []); m.get(g).push(t); }
-    return m;
+    const at = new Map((state.subjects || []).map((s, i) => [s.id, i])), pos = g => !g ? 1e4 : at.has(g) ? at.get(g) : 1e3;
+    return new Map([...m].map((x, i) => [x, i]).sort((a, b) => pos(a[0][0]) - pos(b[0][0]) || a[1] - b[1]).map(x => x[0]));
   }
   const tasksOn = (state, key) => [].concat(...groupsOn(state, key).values());
 
