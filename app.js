@@ -5,7 +5,7 @@ const C = window.Core, MIN = C.MIN;
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const now = () => Date.now();
-const VERSION = '1.5';
+const VERSION = '1.6';
 
 /* ================= 저장 ================= */
 const KEY = 'mysi.state';
@@ -26,8 +26,17 @@ const kvSet = (k, v) => kv('readwrite', s => s.put(v, k)).catch(() => {});
 const kvDel = k => kv('readwrite', s => s.delete(k)).catch(() => {});
 
 let mirrorT;
+/* 이 기기. 어느 기기에서 타이머를 만졌는지 적어 두어, 다른 기기가 그 측정을 자기 것으로 착각하지 않게 한다. */
+const Y = window.Sync || null;
+const ME = { id: ls.get('mysi.dev'), name: matchMedia('(pointer:coarse)').matches ? Math.min(screen.width, screen.height) >= 600 ? '패드' : '휴대폰' : '컴퓨터' };
+if (!/^\w{6,}$/.test(ME.id || '')) { ME.id = C.uid(); ls.set('mysi.dev', ME.id); }
+let runWas = '', byClock = false, actAt = 0; // 타이머의 지난 모습, 저절로 바뀌는 중인지, 알림창에서 누른 시각
 function save() {
-  S.at = now(); const json = JSON.stringify(S);
+  const run = Y ? Y.core(S.active) : '', turn = run !== runWas; runWas = run; if (turn && !byClock) S.turn = { at: actAt || now(), dev: ME.id, name: ME.name };
+  S.at = now(); persist(); linkTouch(turn);
+}
+function persist() {
+  const json = JSON.stringify(S);
   storageOk = ls.set(KEY, json); // 여기가 막히면 두 번째 저장소에 바로 쓴다
   clearTimeout(mirrorT); mirrorT = setTimeout(() => backup(json), storageOk ? 1500 : 0);
 }
@@ -46,7 +55,7 @@ async function load() {
   for (const k of (keys || []).filter(x => String(x).startsWith('snap-')).sort().reverse()) {
     let b = null; try { b = C.normalize(JSON.parse(await kvGet(k))); } catch (e) {}
     if (!b) continue;
-    if (!s) { s = b; setTimeout(() => toast('저장된 사본에서 기록을 되살렸어요.'), 600); }
+    if (!s) { s = b; delete s.link; setTimeout(() => toast('저장된 사본에서 기록을 되살렸어요.'), 600); }
     else if (s.at && b.at > s.at) s = b; // 저장 공간이 모자라 두 번째 저장소에만 쓴 경우
     break;
   }
@@ -75,7 +84,7 @@ function commit(fn, opt = {}) {
 }
 function ensureRoutines() {
   const k = today(), d = day(k), seen = d.routines || (d.routines = []), w = C.dowOf(k); let add = 0;
-  for (const r of S.routines) if (r.days.includes(w) && !seen.includes(r.id)) { if (!same(r, k)) S.tasks.push(fromRoutine(r, k, maxOrder(k) + 1)); seen.push(r.id); add++; }
+  for (const r of S.routines) if (r.days.includes(w) && !seen.includes(r.id)) { /* 어느 기기에서 만들어도 같은 이름표 */ const id = r.id + '-' + k.replace(/-/g, ''); if (!same(r, k) && !task(id)) S.tasks.push({ ...fromRoutine(r, k, maxOrder(k) + 1), id }); seen.push(r.id); add++; }
   if (add) save();
 }
 const same = (r, k) => S.tasks.some(t => t.date === k && t.title.replace(/\s/g, '') === r.title.replace(/\s/g, ''));
@@ -93,7 +102,7 @@ function closeSeg(at) {
   const a = S.active; if (!a || !a.runFrom) return;
   const p = S.sessions[S.sessions.length - 1]; // 재는 방식만 바꿨으면 앞 기록을 그대로 늘린다
   if (p && p.run === a.id && p.e === a.runFrom && p.taskId === a.taskId && p.subjectId === a.subjectId) p.e = Math.max(p.e, at);
-  else if (at - a.runFrom >= 5000) S.sessions.push({ id: C.uid(), run: a.id, taskId: a.taskId, subjectId: a.subjectId, s: a.runFrom, e: at });
+  else if (at - a.runFrom >= 5000) S.sessions.push({ id: a.id + '-' + a.runFrom.toString(36), run: a.id, taskId: a.taskId, subjectId: a.subjectId, s: a.runFrom, e: at }); // 두 기기에서 함께 닫혀도 같은 이름표
   a.runFrom = null;
 }
 function start({ taskId, subjectId }) {
@@ -127,8 +136,9 @@ function resume(at = now()) {
   a.runFrom = at; a.pausedAt = null; audio(); save(); afterTimer(); render();
 }
 // 시각만으로 계산하므로 화면이 꺼져 있었어도 정확하다.
-function reconcile() {
-  const a = S.active; if (!a) return;
+function reconcile() { if (byClock || !S.active || (!mine() && document.visibilityState !== 'visible')) return; byClock = true; try { onClock(); } finally { byClock = false; } }
+function onClock() {
+  const a = S.active;
   const t = now(), m = a.mode;
   if (m.type === 'pomo') {
     const [w, r] = S.settings.pomo;
@@ -149,6 +159,8 @@ function endRun(at = now()) { // 측정을 닫고 결과를 돌려준다
   settleMove(a); S.active = null; save(); afterTimer();
   return { run: a.id, taskId: a.taskId, subjectId: a.subjectId, min, exam: a.mode.type === 'exam', examMin: a.mode.min, endAt: a.mode.type === 'exam' ? a.endAt : null, away: a.away || [] };
 }
+// 이 기기에서 재고 있는지. 다른 기기에서 시작했으면 '화면을 떠나 있었다'고 묻지 않는다.
+const mine = () => !sync || !S.turn || S.turn.dev === ME.id;
 function finish() {
   hideUndo(); // 끝낸 뒤에 되돌리기를 누르면 끝난 측정이 되살아난다
   if (S.active && S.active.missed && restGap() >= 2) return pomoSheet(true);
@@ -235,7 +247,7 @@ function afterTimer() { notifyTimer(); wake(); if (!S.active && noise) playNoise
 async function readCmds() { // 알림창 버튼으로 누른 것 반영
   const q = await kvGet('cmds'); if (!q || !q.length) return;
   await kvDel('cmds');
-  for (const c of q) { const a = S.active; if (!a) break; if (c.type === 'pause' && a.runFrom && c.at > a.runFrom) pause(c.at); if (c.type === 'resume' && !a.runFrom) resume(c.at); }
+  for (const c of q) { const a = S.active; if (!a) break; actAt = c.at; if (c.type === 'pause' && a.runFrom && c.at > a.runFrom) pause(c.at); if (c.type === 'resume' && !a.runFrom) resume(c.at); } actAt = 0;
 }
 
 /* ================= 그림 조각 ================= */
@@ -348,12 +360,13 @@ function tenHtml(k) {
 }
 function tomorrowHtml(k) { // 오늘을 다 끝냈으면 내일로 이어 준다
   const t = C.addDays(k, 1), st = preview(t), n = C.tasksOn(st, t).filter(x => !x.done).length, f = C.forecast(st, t, now());
-  return n ? `<button class="banner" data-a="next" data-v="${t}"><span>내일은 ${n}개, ${C.clockText(C.atMs(t, S.settings.begin, S.settings.startHour))}에 시작하면 ${C.clockText(f.end)}에 끝나요</span><span>보기</span></button>` : `<button class="banner" data-a="next" data-v="${t}"><span>내일 할 일은 아직 비어 있어요</span><span>계획하기</span></button>`;
+  return n ? `<button class="banner" data-a="next" data-v="${t}"><span>내일은 ${n}개, ${C.clockText(f.begun || C.atMs(t, S.settings.begin, S.settings.startHour))}에 시작하면 ${C.clockText(f.end)}에 끝나요</span><span>보기</span></button>` : `<button class="banner" data-a="next" data-v="${t}"><span>내일 할 일은 아직 비어 있어요</span><span>계획하기</span></button>`;
 }
 function nagHtml(k) {
   if (!storageOk && !backupOk) return '<button class="banner" data-a="nag"><span class="danger">저장 공간이 없어서 기록을 저장하지 못했어요</span><span>파일로 보관</span></button>';
   // 기록이 이 폰에만 있으니 한 달에 한 번쯤 보관을 권한다
   const s = S.settings, first = S.sessions.length ? C.dayKey(S.sessions[0].s, s.startHour) : k, from = [s.exported, s.nagged && C.addDays(s.nagged, -23)].filter(Boolean).sort().pop();
+  if (sync) return linkStuck() ? '<button class="banner" data-a="tab" data-v="set"><span class="danger">다른 기기와 맞추지 못하고 있어요</span><span>확인</span></button>' : '';
   if (window.DEMO || C.diffDays(first, k) < 14 || (from && C.diffDays(from, k) < 30)) return '';
   return `<button class="banner" data-a="nag"><span>${s.exported ? '기록을 보관한 지 한 달이 지났어요' : '기록이 이 기기에만 있어요'}</span><span>파일로 보관</span></button>`;
 }
@@ -392,7 +405,7 @@ function viewPlan() {
 <div class="dnav" style="margin-top:0"><button data-a="pday" data-v="${C.addDays(base, -7) < k0 ? k0 : C.addDays(base, -7)}" aria-label="이전 주" ${base <= k0 ? 'disabled' : ''}>${I.l}</button><b>${+base.slice(5, 7)}월 ${+base.slice(8)}일부터 7일</b><button data-a="pday" data-v="${C.addDays(base, 7)}" aria-label="다음 주">${I.r}</button></div>
 <div class="week">${w}</div>
 <section style="margin-top:20px"><div class="sechead"><h2>${planKey === k0 ? '오늘' : C.dateText(planKey)}</h2><button class="link" data-a="add" data-v="${planKey}">할 일 추가</button></div>
-${f.blocks.length ? `<p class="sub">${f.blocks.map(b => `${C.hm(b.s)}~${C.hm(b.e)} ${esc(b.name)}`).join(', ')} 빼고 계산해요.</p>` : ''}${tasks.length ? `<p class="sub" style="margin-bottom:4px">${f.empty ? '다 끝냈어요.' : `${planKey === k0 ? '지금부터' : C.clockText(C.atMs(planKey, S.settings.begin, S.settings.startHour)) + '에'} 시작하면 <b style="color:var(--ink)">${C.clockText(f.end)}</b>에 끝나요.${f.over >= 1 ? ` 취침을 ${C.dur(f.over)} 넘겨요.` : ''}`}</p>${groupsHtml(st, planKey, f, spd, used)}` : '<p class="empty">이 날은 아직 비어 있어요.</p>'}</section>
+${f.blocks.length ? `<p class="sub">${f.blocks.map(b => `${C.hm(b.s)}~${C.hm(b.e)} ${esc(b.name)}`).join(', ')} 빼고 계산해요.</p>` : ''}${tasks.length ? `<p class="sub" style="margin-bottom:4px">${f.empty ? '다 끝냈어요.' : `${planKey === k0 ? '지금부터' : C.clockText(f.begun || C.atMs(planKey, S.settings.begin, S.settings.startHour)) + '에'} 시작하면 <b style="color:var(--ink)">${C.clockText(f.end)}</b>에 끝나요.${f.over >= 1 ? ` 취침을 ${C.dur(f.over)} 넘겨요.` : ''}`}</p>${groupsHtml(st, planKey, f, spd, used)}` : '<p class="empty">이 날은 아직 비어 있어요.</p>'}</section>
 <section id="ddsec"><div class="sechead"><h2>D-day</h2><button class="link" data-a="dday">추가</button></div>${dd.length ? dd.map(d => { const g = C.diffDays(k0, d.date); return `<button class="dday" data-a="dday" data-id="${d.id}"><span class="num">${g > 0 ? 'D-' + g : g ? 'D+' + -g : 'D-0'}</span><span class="grow"><b>${esc(d.name)}</b> <span class="sub">${C.dateText(d.date)}${d.pin ? ', 오늘 화면에 고정' : ''}</span></span></button>`; }).join('') : '<p class="empty">시험 날짜를 넣어 두면 오늘 화면에 남은 날이 보여요.</p>'}</section>
 <section><div class="sechead"><h2>공부 못 하는 시간</h2><button class="link" data-a="fixed">추가</button></div>${S.fixed.some(x => !x.date || x.date >= k0) ? S.fixed.filter(x => !x.date || x.date >= k0).map(x => `<button class="item" data-a="fixed" data-id="${x.id}"><span class="grow"><b>${esc(x.name)}</b><br><span class="sub">${x.date ? C.dateText(x.date) : C.daysText(x.days)} ${x.start}~${x.end}</span></span></button>`).join('') : '<p class="empty">학원, 식사, 약속을 넣으면 그 시간은 빼고 끝나는 시각을 계산해요.</p>'}</section>
 <section><div class="sechead"><h2>반복 할 일</h2><button class="link" data-a="routine">추가</button></div>${S.routines.length ? S.routines.map(x => `<button class="item" data-a="routine" data-id="${x.id}"><i class="dot" style="${col(x.subjectId)}"></i><span class="grow"><b>${esc(x.title)}</b><br><span class="sub">${C.daysText(x.days)}${x.est ? ', ' + C.dur(x.est) : ''}</span></span></button>`).join('') : '<p class="empty">단어 외우기처럼 되풀이하는 일은 한 번만 넣으면 그날 아침에 저절로 들어와요.</p>'}</section>`;
@@ -584,9 +597,10 @@ ${standalone() || window.DEMO ? '' : `<button class="banner" data-a="install"><s
 <section><h2>측정</h2>
 <label class="set"><span>뽀모도로<small>집중과 휴식 길이</small></span><select data-set="pomo">${[['25-5', '25분, 5분'], ['40-10', '40분, 10분'], ['50-10', '50분, 10분'], ['80-10', '80분, 10분']].map(([v, l]) => `<option value="${v}" ${v === s.pomo.join('-') ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
 ${sw('sound', '소리')}${sw('vibrate', '진동')}${sw('notify', '측정 중 알림', '알림창에서 바로 멈추고 이어서 할 수 있어요')}</section>
-<section><h2>내 기록 보관</h2><p class="note" style="margin-top:4px">기록은 이 기기에만 저장돼요. 브라우저 데이터를 지우거나 폰을 바꾸면 사라지니 가끔 파일로 내보내 두세요.${s.exported ? ` 마지막으로 내보낸 날은 ${C.dateText(s.exported)}이에요.` : ''}</p>
+${viewLink()}
+<section><h2>내 기록 보관</h2><p class="note" style="margin-top:4px">${sync ? '기록은 연결한 기기와 내 GitHub 저장소에 함께 있어요. 그래도 가끔 파일로 내보내 두면 더 안전해요.' : '기록은 이 기기에만 저장돼요. 브라우저 데이터를 지우거나 폰을 바꾸면 사라지니 가끔 파일로 내보내 두세요.'}${s.exported ? ` 마지막으로 내보낸 날은 ${C.dateText(s.exported)}이에요.` : ''}</p>
 <div class="adds"><button class="btn ghost" data-a="export">파일로 내보내기</button><button class="btn ghost" data-a="import">파일 불러오기</button></div>
-<button class="set" data-a="wipe" style="margin-top:10px"><span class="danger">기록 모두 지우기</span></button></section>
+<button class="set" data-a="wipe" style="margin-top:10px"><span class="danger">${sync ? '이 기기의 기록 지우기' : '기록 모두 지우기'}</span></button></section>
 <p class="note" style="margin-top:28px">몇시끝 ${VERSION}</p>`;
 }
 
@@ -646,6 +660,7 @@ function tick() {
     else { show = Math.max(0, w * MIN - (a.roundMs || 0) - (a.runFrom ? n - a.runFrom : 0)); st = `${a.round || 1}번째 집중${a.runFrom ? '' : ', 멈춤'}`; }
   } else if (m.type === 'exam') { const left = m.min * MIN - ms + (a.base || 0); show = Math.abs(left); st = left >= 0 ? `${m.min}분 중 남은 시간` : '시험 시간을 넘긴 시간'; if (!a.runFrom) st += ', 멈춤'; }
   else if (!a.runFrom) st = `${C.clockText(a.pausedAt || n)}부터 멈춰 있어요`;
+  if (!st && !mine() && S.turn.name) st = `${S.turn.name}에서 시작한 측정이에요`;
   const txt = hms(show + (show !== ms ? 999 : 0));
   document.title = `${a.runFrom ? '' : '멈춤 '}${hms(ms)} ${subj(a.subjectId).name}`;
   $$('[data-live]').forEach(x => { x.textContent = txt; });
@@ -847,6 +862,7 @@ function examSheet() {
   sheet(`시험 시간 ${m}분이 끝났어요`, `<p>${C.clockText(a.endAt)}에 시간이 다 됐고, 그 뒤로 <b>${C.dur(examPast())}</b> 더 재고 있었어요.${a.late ? ' 화면이 꺼져 있으면 휴대폰이 앱을 재워서 종을 울리지 못해요.' : ''}</p>`, `<button class="btn ghost" data-a="excont">계속 풀었어요</button><button class="btn" data-a="excut">${m}분만 남기기</button>`);
 }
 function pomoMore(from, to) {
+  if (!S.active || !S.active.restFrom) return;
   commit(() => { const a = S.active; S.sessions.push({ id: C.uid(), run: a.id, taskId: a.taskId, subjectId: a.subjectId, s: from, e: to }); a.restFrom = to; a.restRang = false; a.missed = null; }, { undo: `${C.dur((to - from) / MIN)}을 더했어요.` });
 }
 // 재는 동안 화면을 떠나 있던 시간을 뺀다
@@ -858,7 +874,7 @@ function cutAway(run, from, to) {
 }
 
 /* ---------- AI 일정 ---------- */
-let wish = '';
+let wish = '', coachT;
 function aiSheet(step = 1) {
   const k = today(); draft = { kind: 'ai', step, from: (draft && draft.from) || k, to: (draft && draft.to) || k, range: (draft && draft.range) || 'today' }; drawAi();
 }
@@ -867,8 +883,9 @@ function drawAi() {
   if (d.step === 1) sheet('AI 일정 넣기', `${seg}<div class="f"><span>언제 계획인가요?</span>${chips('range', [['today', '오늘'], ['tomorrow', '내일'], ['week', '앞으로 7일'], ['custom', '직접 정하기']], d.range)}</div>
 ${d.range === 'custom' ? `<div class="two"><label class="f"><span>시작</span><input type="date" id="af" min="${k}" value="${d.from}"></label><label class="f"><span>끝</span><input type="date" id="at" min="${d.from}" value="${d.to}"></label></div>` : ''}
 <label class="f"><span>하고 싶은 것, 지금 상황</span><textarea id="aw1" rows="4" placeholder="예) 겨울방학 동안 고전시가 20편 끝내기. 수Ⅰ 삼각함수가 약함. 목요일은 저녁에 약속 있음.">${esc(wish)}</textarea></label>
-<p class="note">과목별 실제 속도, 못 끝낸 일, D-day, 학원 시간은 앱이 알아서 붙여요.</p><details><summary>AI에게 보낼 글 미리 보기</summary><div class="prompt" id="apv"></div></details>`, `${navigator.share ? '<button class="btn ghost" data-a="aishare">AI 앱으로 보내기</button>' : ''}<button class="btn" data-a="aicopy">글 복사하기</button>`);
-  else sheet('AI 일정 넣기', `${seg}${d.asks && d.asks.length ? `<div class="asks"><b>AI가 계획 대신 질문을 보냈어요</b><ul>${d.asks.map(x => `<li>${esc(x)}</li>`).join('')}</ul><p>AI와 나누던 대화에서 답해 준 다음, 새로 받은 계획을 아래에 붙여넣으세요.</p><button class="link" data-a="ainclear" style="padding:0">아래 글 지우기</button></div>` : ''}<label class="f"><span>AI가 준 답을 통째로 붙여넣으세요</span><textarea id="ain" rows="9" placeholder="${k} | 수학 | 수열 기출 20문항 | 60분 | 필수">${esc(d.text || '')}</textarea></label>
+<details class="coach"><summary>${S.coach ? `내 지시문 저장됨 (${S.coach.length.toLocaleString()}자)` : '늘 같이 보낼 내 지시문 저장해 두기'}</summary><p class="note" style="margin-top:8px">목표, 교재, 강의 목록처럼 매번 같은 내용을 한 번만 적어 두세요. 답을 쓰는 양식은 앱이 맨 끝에 붙이니 적지 않아도 돼요.</p><textarea id="aw2" rows="7" aria-label="내 지시문" maxlength="30000">${esc(S.coach || '')}</textarea></details>
+<p class="note">과목별 실제 속도, 못 끝낸 일, D-day, 학원 시간은 앱이 알아서 붙여요.</p><details><summary>AI에게 보낼 글 미리 보기</summary><div class="prompt" id="apv"></div></details><button class="link" data-a="aiform" style="padding:14px 0 0">양식만 복사하기</button>`, `${navigator.share ? '<button class="btn ghost" data-a="aishare">AI 앱으로 보내기</button>' : ''}<button class="btn" data-a="aicopy">글 복사하기</button>`);
+  else sheet('AI 일정 넣기', `${seg}${d.asks && d.asks.length ? `<div class="asks"><b>AI가 계획 대신 질문을 보냈어요</b><ul>${d.asks.map(x => `<li>${esc(x)}</li>`).join('')}</ul><p>AI와 나누던 대화에서 답해 준 다음, 새로 받은 계획을 아래에 붙여넣으세요.</p><button class="link" data-a="ainclear" style="padding:0">아래 글 지우기</button></div>` : d.failed ? `<div class="asks"><b>앱이 읽을 수 있는 줄을 찾지 못했어요</b><p>아래 단추로 복사한 글을 AI와 나누던 대화에 붙여넣으면, 같은 계획을 앱 양식으로 다시 써 줘요. 그 답을 여기에 넣으세요.</p><button class="btn ghost" data-a="aifix">다시 써 달라는 글 복사</button></div>` : ''}<label class="f"><span>AI가 준 답을 통째로 붙여넣으세요</span><textarea id="ain" rows="9" placeholder="${k} | 수학 | 수열 기출 20문항 | 60분 | 필수 | -">${esc(d.text || '')}</textarea></label>
 <p class="note">앞뒤 설명이 섞여 있어도 괜찮고, 표나 목록, 시간표 모양이어도 읽어요. AI가 먼저 질문하면 거기서 답해 주고 마지막에 받은 계획을 넣으세요. 앱으로 설치했다면 AI 답 글을 선택한 뒤 공유에서 몇시끝을 골라도 돼요.</p>`, '<button class="btn ghost" data-a="aipaste">붙여넣기</button><button class="btn" data-a="airead">할 일로 바꾸기</button>');
   if (d.step === 1) promptPv();
 }
@@ -882,8 +899,10 @@ async function copy(text) {
 }
 function readPlan(text) {
   clearToast();
+  const cut = Math.max(...['그때 이 양식으로 계획을 써.', '틀린 줄은 고쳐서 보내.'].map(x => { const i = text.lastIndexOf(x); return i < 0 ? -1 : i + x.length; }));
+  if (cut > 0 && text.includes('[출력 양식]')) { const rest = text.slice(cut).trim(); if (rest.length < 10) return toast('이건 AI에게 보낼 글이에요. AI에게 보낸 다음, 받은 답을 넣어 주세요.'); text = rest; }
   const r = C.parsePlan(text, { ...ctx(), base: planBase() }), has = new Set(S.tasks.map(t => t.date + '|' + t.title.replace(/\s/g, '')));
-  if (!(r.tasks.length + r.routines.length + r.ddays.length + r.fixed.length + r.mocks.length)) { draft = { ...draft, kind: 'ai', step: 2, text, asks: r.asks }; drawAi(); return r.asks.length ? undefined : toast(/^\s*https?:\/\/\S+\s*$/.test(text) ? '링크만 왔어요. AI 답 글을 복사해서 붙여넣어 주세요.' : text.trim() ? '할 일로 바꿀 줄을 찾지 못했어요. AI 답 전체를 넣었는지 확인해 주세요.' : '먼저 AI 답을 붙여넣어 주세요.'); }
+  if (!(r.tasks.length + r.routines.length + r.ddays.length + r.fixed.length + r.mocks.length)) { draft = { ...draft, kind: 'ai', step: 2, text, asks: r.asks, failed: !r.asks.length && text.trim().length > 20 }; drawAi(); return r.asks.length || draft.failed ? undefined : toast(/^\s*https?:\/\/\S+\s*$/.test(text) ? '링크만 왔어요. AI 답 글을 복사해서 붙여넣어 주세요.' : text.trim() ? '할 일로 바꿀 줄을 찾지 못했어요. AI 답 전체를 넣었는지 확인해 주세요.' : '먼저 AI 답을 붙여넣어 주세요.'); }
   const T = r.tasks.map(t => ({ ...t, dup: has.has(t.date + '|' + t.title.replace(/\s/g, '')) })).map(t => ({ ...t, on: !t.past && !t.dup })).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
   draft = { kind: 'imp', tasks: T, routines: r.routines.map(x => ({ ...x, on: !S.routines.some(y => y.title === x.title) })), ddays: r.ddays.map(x => ({ ...x, on: !S.ddays.some(y => y.name === x.name && y.date === x.date) })), fixed: r.fixed.map(x => ({ ...x, on: !(x.date && x.date < today()) && !S.fixed.some(y => y.name === x.name && y.start === x.start && (y.date || '') === (x.date || '')) })), mocks: r.mocks.map(x => ({ ...x, on: x.date <= today() && !S.mocks.some(y => y.date === x.date && y.name === x.name && x.scores.every(z => { const s = C.matchSubject(z.subject, S.subjects); return s && y.scores[s.id]; })) })), skipped: r.skipped.concat(r.asks), replace: false };
   drawImp();
@@ -903,7 +922,7 @@ function drawImp() {
 ${simple('routines', '반복 할 일', x => `<b>${esc(x.title)}</b><span class="sub">${C.daysText(x.days)}${x.est ? ', ' + C.dur(x.est) : ''}</span>`)}${simple('fixed', '공부 못 하는 시간', x => `<b>${esc(x.name)}</b><span class="sub">${x.date ? C.dateText(x.date) : C.daysText(x.days)} ${x.start}~${x.end}</span>`)}${simple('ddays', 'D-day', x => `<b>${esc(x.name)}</b><span class="sub">${C.dateText(x.date)}</span>`)}
 ${simple('mocks', '모의고사 성적', x => `<b>${esc(x.name)}</b><span class="sub">${C.dateText(x.date)}, ${x.kind === 'own' ? '학원·사설' : '학평·모평'}</span>${x.scores.map(z => `<span>${esc(z.subject)} ${C.scoreText(z)}${C.whyText(z) ? `<span class="sub">, ${C.whyText(z)}</span>` : ''}</span>`).join('')}`)}
 ${clash ? `<div class="f chips"><button class="chip" data-a="ireplace" aria-pressed="${d.replace}">그 날의 안 끝난 일은 지우고 넣기</button></div>` : ''}
-${fresh.length ? `<p class="note">${fresh.map(esc).join(', ')} 과목은 새로 만들어요.</p>` : ''}${d.skipped.length ? `<details><summary>읽지 못한 줄 ${d.skipped.length}개</summary><div class="prompt" style="margin-top:0">${d.skipped.map(esc).join('\n')}</div></details>` : ''}`, `<button class="btn ghost" data-a="aistep" data-v="2" style="flex:.6">뒤로</button><button class="btn" data-a="igo" ${cnt ? '' : 'disabled'}>${cnt}개 넣기</button>`);
+${fresh.length ? `<p class="note">${fresh.map(esc).join(', ')} 과목은 새로 만들어요.</p>` : ''}${d.skipped.length ? `<details><summary>읽지 못한 줄 ${d.skipped.length}개</summary><div class="prompt" style="margin-top:0">${d.skipped.map(esc).join('\n')}</div><button class="link" data-a="aifix" style="padding:12px 0 0">AI에게 다시 써 달라는 글 복사</button></details>` : ''}`, `<button class="btn ghost" data-a="aistep" data-v="2" style="flex:.6">뒤로</button><button class="btn" data-a="igo" ${cnt ? '' : 'disabled'}>${cnt}개 넣기</button>`);
   $('#sheet').scrollTop = top;
 }
 function addSubject(name) { const used = S.subjects.map(s => s.color), c = [0, 1, 2, 3, 4, 5, 6, 7].find(x => !used.includes(x)), s = { id: C.uid(), name: name.slice(0, 20), color: c == null ? S.subjects.length % 8 : c }; S.subjects.push(s); return s; }
@@ -957,7 +976,7 @@ function installSheet() {
 }
 function welcome() {
   draft = { kind: 'welcome' };
-  sheet('두 가지만 정하고 시작해요', `<p class="sub">나중에 설정에서 바꿀 수 있어요.</p><label class="f"><span>보통 몇 시에 자나요?</span><input type="time" id="n1" value="${S.settings.bed}"></label><label class="f"><span>공부는 보통 몇 시에 시작하나요?</span><input type="time" id="n2" value="${S.settings.begin}"></label><div class="f"><span>D-day</span><div class="chips"><button class="chip" data-a="flip" data-k="sn" aria-pressed="false">2028학년도 수능</button></div></div>`, '<button class="btn" data-a="wsave">시작하기</button>', () => { if (!S.onboarded) { S.onboarded = true; save(); } });
+  sheet('두 가지만 정하고 시작해요', `<p class="sub">나중에 설정에서 바꿀 수 있어요.</p><label class="f"><span>보통 몇 시에 자나요?</span><input type="time" id="n1" value="${S.settings.bed}"></label><label class="f"><span>공부는 보통 몇 시에 시작하나요?</span><input type="time" id="n2" value="${S.settings.begin}"></label><div class="f"><span>D-day</span><div class="chips"><button class="chip" data-a="flip" data-k="sn" aria-pressed="false">2028학년도 수능</button></div></div>${Y && !window.DEMO ? '<button class="link" style="margin-top:18px" data-a="linkscan">다른 기기에서 쓰고 있었다면 연결하기</button>' : ''}`, '<button class="btn" data-a="wsave">시작하기</button>', () => { if (!S.onboarded) { S.onboarded = true; save(); } });
 }
 function shareCard(k) {
   const W = 1080, c = document.createElement('canvas'), x = c.getContext('2d'), n = now(), list = C.daySessions(S, k, n), by = [...C.bySubject(list)].sort((a, b) => b[1] - a[1]).slice(0, 7), cl = C.cells(S, k, n), on = cl.map((v, i) => v ? i : -1).filter(i => i >= 0), hr = t => Math.floor((t - C.dayStart(k, S.settings.startHour)) / C.HOUR), r0 = on.length ? Math.floor(on[0] / 6) : hr(list[0].s), r1 = on.length ? Math.floor(on[on.length - 1] / 6) : hr(list[list.length - 1].e - 1), rows = r1 - r0 + 1, rh = Math.min(84, 1080 / Math.max(rows, 1)), cs = getComputedStyle(document.documentElement), v = p => cs.getPropertyValue(p).trim(), H = Math.max(760, 430 + by.length * 78 + 110, Math.round(430 + rows * rh + 100)), color = id => v('--c' + subj(id).color);
@@ -979,15 +998,127 @@ async function deliver(blob, name) {
 }
 function ask(title, msg, yes, fn) { draft = { kind: 'ask', fn }; sheet(title, `<p>${msg}</p>`, `<button class="btn ghost" data-a="close">취소</button><button class="btn" data-a="askyes">${yes}</button>`); }
 
+/* ================= 기기 연결 ================= */
+const LINK = 'mysi.link';
+let sync = null, waking = false, linkT, linkDirty = 0, linkAt = 0, linkErr = '', linkBusy = 0, linkHold = 0, lastPoll = 0;
+const linkCfg = () => { try { const c = JSON.parse(ls.get(LINK)); return c && c.key && c.token ? c : null; } catch (e) { return null; } };
+const linkIo = { state: () => S, now, apply: fromOthers, get: () => kvGet('sync'), set: r => kvSet('sync', r) };
+function linkLoad() { const c = Y && !window.DEMO && linkCfg(); sync = c ? Y.link(Y.config(c), linkIo) : null; }
+// 저장할 때마다: 잠깐 모았다가 올린다. 타이머를 만진 건 바로.
+function linkTouch(fast) {
+  if (!sync) return; linkDirty = linkDirty || now(); clearTimeout(linkT);
+  linkT = setTimeout(linkNow, Math.max(200, Math.min(fast ? 400 : 2500, linkDirty + 8000 - now())));
+}
+// 맞추기. 같은 기기에서 창을 둘 열어도 한 번에 하나씩만.
+async function linkNow() {
+  if (!sync || now() < linkHold) return false; clearTimeout(linkT); lastPoll = now(); const y = sync, was = linkErr; linkBusy++; linkDirty = 0;
+  try { await (navigator.locks ? navigator.locks.request('mysi-sync', () => y.sync()) : y.sync()); linkErr = ''; linkAt = now(); return true; }
+  catch (e) { linkErr = e.code || 'other'; linkDirty = linkDirty || now(); linkHold = linkErr === 'limit' ? now() + (e.wait || 60) * 1000 : ['offline', 'busy'].includes(linkErr) ? 0 : now() + 60000; return false; }
+  finally { linkBusy--; lastPoll = now(); if (was !== linkErr || tab === 'set') linkShow(); }
+}
+function linkPoll() {
+  if (!sync || linkBusy) return; const t = now(), gone = t - lastPoll, hid = document.visibilityState !== 'visible';
+  if (hid && !S.active) return; if (gone >= (hid ? 60000 : linkErr ? 20000 : S.active || t - touched < 5 * MIN ? 8000 : 20000)) linkNow();
+}
+// 화면을 켜면 다른 기기에서 한 일을 먼저 받아 온 뒤에 시간을 계산한다. 인터넷이 느리면 2.5초만 기다린다.
+async function linkWake() { if (!sync || waking) return; waking = true; render(); await Promise.race([linkNow(), new Promise(ok => setTimeout(ok, 2500))]); waking = false; }
+// 합친 결과를 받는다. id는 '이 저장소와 맞춘 기록'이라는 표시로, 꼭 새겨 둔다.
+function fromOthers(M, id) {
+  if (!M) { S.link = id; persist(); return; }
+  const was = S, keep = {}; for (const k of Y.LOCAL) keep[k] = S.settings[k];
+  S = C.normalize({ ...M, settings: { ...M.settings, ...keep }, onboarded: true, link: id, at: now() }); runWas = Y.core(S.active); hideUndo(); persist();
+  const d = draft, lost = d && d.id && ['tasks', 'sessions', 'routines', 'fixed', 'ddays', 'mocks', 'subjects'].some(k => was[k].some(x => x.id === d.id) && !S[k].some(x => x.id === d.id));
+  // 재던 시간을 묻는 창은, 그 측정을 다른 기기에서 끝내거나 멈췄으면 물을 것이 없어진다
+  const over = d && ['pomo', 'away', 'over', 'exam'].includes(d.kind) && Y.core(was.active) !== runWas;
+  if ($('#sheet').open && (lost || over || (d && d.kind === 'welcome'))) { d.saved = true; closeSheet(); if (lost) toast('다른 기기에서 지운 항목이에요.'); }
+  if ($('#focus').open && !S.active) { closeFocus(); if (S.turn && S.turn.dev !== ME.id) toast(`${S.turn.name || '다른 기기'}에서 측정을 끝냈어요.`); }
+  theme(); afterTimer(); const f = document.activeElement; if (!dragging && !(f && $('#view').contains(f) && /INPUT|SELECT/.test(f.tagName))) render();
+}
+const LINKERR = {
+  offline: ['인터넷이 안 돼서 기다리고 있어요. 이 기기에는 그대로 저장돼요.'], busy: ['다른 기기와 겹쳐서 잠시 뒤에 다시 맞출게요.'], limit: ['GitHub가 잠깐 쉬어 달라고 해요. 곧 다시 맞출게요.'],
+  auth: ['GitHub 키가 만료됐거나 지워졌어요. 키를 새로 만들어 넣어 주세요.', 1], missing: ['저장소를 찾을 수 없어요. 키를 만들 때 이 저장소를 골랐는지 확인해 주세요.', 1], denied: ['이 키로는 저장할 수 없어요. 키의 Contents 권한이 Read and write인지 확인해 주세요.', 1],
+  public: ['저장소가 공개로 되어 있어요. GitHub에서 비공개로 바꿔 주세요.', 1], key: ['다른 열쇠로 잠긴 기록이에요. 이미 연결한 기기에서 QR을 띄워 다시 연결해 주세요.', 1], other: ['맞추다가 문제가 생겼어요. 잠시 뒤에 다시 해 볼게요.']
+};
+const linkText = () => linkErr ? (LINKERR[linkErr] || LINKERR.other)[0] : linkAt ? now() - linkAt < 60000 ? '방금 맞췄어요.' : `${C.clockText(linkAt)}에 맞췄어요.` : '맞추고 있어요.';
+const linkStuck = () => !!(sync && linkErr && (LINKERR[linkErr] || [])[1]);
+function linkShow() { const e = $('#linkst'); if (e) { e.textContent = linkText(); e.classList.toggle('danger', linkStuck()); } if (tab === 'today' && !$('#sheet').open && !dragging) render(); }
+function viewLink() {
+  if (!Y || window.DEMO) return '';
+  if (!sync) return `<section><h2>기기 연결</h2><p class="note" style="margin-top:4px">휴대폰과 패드에서 같은 기록을 이어서 쓸 수 있어요. 한쪽에서 시작한 측정을 다른 쪽에서 멈출 수도 있어요.</p><div class="adds"><button class="btn ghost" data-a="link1">처음 연결하기</button><button class="btn ghost" data-a="linkscan">QR 찍기</button></div><p class="note">이미 연결한 기기가 있으면 그 기기에서 QR을 띄우고, 여기서 QR 찍기를 누르세요.</p></section>`;
+  return `<section><h2>기기 연결</h2><p class="note${linkStuck() ? ' danger' : ''}" style="margin-top:4px" id="linkst" role="status">${linkText()}</p><div class="adds"><button class="btn ghost" data-a="linkqr">다른 기기 추가</button><button class="btn ghost" data-a="linknow">지금 맞추기</button></div>${linkStuck() ? '<button class="set" data-a="link1"><span>GitHub 키 다시 넣기</span></button>' : ''}<button class="set" data-a="linkoff"><span>이 기기 연결 끊기</span></button></section>`;
+}
+const HOME = /^([\w-]+)\.github\.io$/.exec(location.hostname), KEYNEW = o => `https://github.com/settings/personal-access-tokens/new?name=${encodeURIComponent('몇시끝')}&description=${encodeURIComponent('몇시끝 앱이 기기끼리 기록을 맞출 때 써요')}&target_name=${encodeURIComponent(o)}&expires_in=none&contents=write`;
+// 처음 연결: 키를 한 번만 넣는다. 다음 기기부터는 QR로.
+function linkSheet() {
+  const c = linkCfg(), own = c ? c.owner : HOME ? HOME[1] : '', name = c ? c.owner + '/' + c.repo : own ? own + '/mysi-data' : '';
+  draft = { kind: 'link' };
+  sheet(c ? 'GitHub 키 다시 넣기' : '처음 연결하기', `<p class="sub">기록은 잠긴 채로 내 GitHub 비공개 저장소에 올라가요. 열쇠는 연결한 기기에만 있어요.</p>
+<ol class="steps"><li>아래 단추로 GitHub을 열고, <b>Repository access</b>에서 <b>Only select repositories</b>를 눌러 <b>${esc(name.split('/')[1] || 'mysi-data')}</b>를 골라요.</li><li>맨 아래 <b>Generate token</b>을 누르고 나온 키를 복사해요.</li><li>여기에 붙여넣어요.</li></ol>
+<a class="btn ghost" href="${esc(KEYNEW(own))}" target="_blank" rel="noopener noreferrer">GitHub에서 키 만들기</a>
+<label class="f"><span>저장소</span><input type="text" id="n1" value="${esc(name)}" autocapitalize="off" autocomplete="off" spellcheck="false"></label><label class="f"><span>키</span><input type="text" class="secret" id="n2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_"></label><p class="note danger" id="linkmsg" role="alert"></p>`, '<button class="btn" data-a="linkgo">연결하기</button>');
+}
+const linkSay = (m, on) => { const e = $('#linkmsg'); if (e) e.textContent = m; $$('#sheet .shfoot .btn').forEach(b => { b.disabled = !!on; }); };
+// 실제로 한 번 맞춰 보고, 되면 그때 저장한다
+async function linkTry(c) {
+  const had = sync, blank = Y.blank(Y.doc(S)), n0 = S.sessions.length; linkSay('기록을 맞추고 있어요.', true); await kvSet('before-link', JSON.stringify(S));
+  const y = Y.link(Y.config(c), linkIo); let code = '';
+  try { await y.check(); sync = y; linkHold = 0; await (navigator.locks ? navigator.locks.request('mysi-sync', () => y.sync()) : y.sync()); } catch (e) { code = e.code || 'other'; }
+  if (code) { sync = had; if (!had) delete S.link; persist(); linkSay((LINKERR[code] || LINKERR.other)[0].replace('이 기기에는 그대로 저장돼요.', '연결된 뒤에 다시 해 주세요.')); return code; }
+  const { fresh, ...keep } = c; ls.set(LINK, JSON.stringify(keep)); linkLoad(); linkErr = ''; linkAt = now(); render(true); return { blank, n0 };
+}
+async function linkGo() {
+  const m = val('n1').replace(/^https:\/\/github\.com\//, '').match(/^([\w-]{1,40})\/([\w-]{1,60})\/?$/), token = val('n2').replace(/\s/g, ''), old = linkCfg();
+  if (!m) return linkSay('저장소는 이름/mysi-data 모양으로 적어 주세요.'); if (!/^(github_pat_|ghp_)[A-Za-z0-9_]{20,}$/.test(token)) return linkSay('키가 아닌 것 같아요. github_pat_로 시작하는 글자를 모두 붙여넣어 주세요.');
+  const same = old && old.owner === m[1] && old.repo === m[2], c = { owner: m[1], repo: m[2], token, key: same ? old.key : Y.newKey() };
+  const r = await linkTry(c); if (r === 'key' && !same) { draft.c = c; return ask2('이 저장소에는 이미 기록이 있어요', '전에 연결한 기기가 있으면 그 기기에서 QR을 띄워 연결해 주세요. 그 기기가 이제 없으면 저장소를 비우고 새로 시작할 수 있어요. 이 기기의 기록은 그대로 있어요.', '저장소를 비우고 시작', c); }
+  if (typeof r === 'string') return; closeSheet(); if (old) toast('다시 연결했어요. 다른 기기도 QR로 다시 연결해 주세요.', 'QR 보기', qrSheet); else qrSheet(true);
+}
+function ask2(title, msg, yes, c) { draft = { kind: 'link', c }; sheet(title, `<p>${msg}</p><p class="note danger" id="linkmsg" role="alert"></p>`, `<button class="btn ghost" data-a="linkscan">QR 찍기</button><button class="btn" data-a="linkwipe">${yes}</button>`); }
+const got = {}, script = src => got[src] = got[src] || new Promise((ok, no) => { const e = document.createElement('script'); e.src = src; e.onload = ok; e.onerror = () => { e.remove(); delete got[src]; no(new Error(src)); }; document.head.append(e); });
+async function qrSheet(first) {
+  const c = linkCfg(); if (!c) return; try { await script('qr.js'); } catch (e) { return toast('QR을 그리지 못했어요. 인터넷을 확인해 주세요.'); }
+  const q = window.qrcode(0, 'L'); q.addData(Y.code(c)); q.make(); const n = q.getModuleCount(); let d = ''; for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.isDark(y, x)) d += `M${x + 4} ${y + 4}h1v1h-1z`;
+  draft = { kind: 'qr' };
+  sheet(first === true ? '연결됐어요. 다른 기기도 연결해요' : '다른 기기 추가', `<ol class="steps"><li>다른 기기에서 몇시끝을 열어요.</li><li>설정의 기기 연결에서 <b>QR 찍기</b>를 눌러요.</li><li>이 QR을 비춰요.</li></ol><svg class="qr" viewBox="0 0 ${n + 8} ${n + 8}" role="img" aria-label="기기 연결 QR" shape-rendering="crispEdges"><path fill="#fff" d="M0 0h${n + 8}v${n + 8}H0z"/><path fill="#000" d="${d}"/></svg><p class="note">이 QR에는 내 기록을 여는 열쇠가 들어 있어요. 다른 사람에게 보여 주거나 올리지 마세요.</p>`, '<button class="btn ghost" data-a="linkcopy">코드 복사</button><button class="btn" data-a="close">닫기</button>');
+}
+let cam = null; const camOff = () => { if (cam) { cam.getTracks().forEach(t => t.stop()); cam = null; } };
+async function scanSheet() {
+  camOff(); draft = { kind: 'scan' };
+  sheet('QR 찍기', '<p class="sub">연결한 기기의 설정에서 다른 기기 추가를 누르면 QR이 나와요.</p><div class="cam"><video id="cam" playsinline muted></video><p id="camst">카메라를 켜고 있어요.</p></div><label class="f"><span>카메라가 안 되면 코드 붙여넣기</span><input type="text" id="n1" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="mysi1."></label><p class="note danger" id="linkmsg" role="alert"></p>', '<button class="btn" data-a="linkcode">코드로 연결하기</button>', camOff);
+  const here = draft, say = m => { const e = $('#camst'); if (e) { e.textContent = m; e.hidden = !m; } };
+  try { const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } } }); if (draft !== here) { s.getTracks().forEach(t => t.stop()); return; } cam = s; const v = $('#cam'); v.srcObject = s; await v.play(); say(''); }
+  catch (e) { return say(e && e.name === 'NotAllowedError' ? '카메라가 막혀 있어요. 주소창 왼쪽의 설정에서 카메라를 허용하거나, 아래에 코드를 붙여넣어 주세요.' : '카메라를 켤 수 없어요. 아래에 코드를 붙여넣어 주세요.'); }
+  let det = null; try { if (window.BarcodeDetector && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) det = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) {}
+  if (!det) try { await script('scan.js'); } catch (e) { return say('QR을 읽는 도구를 받지 못했어요. 인터넷을 확인해 주세요.'); }
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
+  while (cam && draft === here) {
+    const v = $('#cam'); let t = '';
+    try { if (v.videoWidth) { if (det) t = ((await det.detect(v))[0] || {}).rawValue || ''; else { const k = Math.min(1, 800 / v.videoWidth); cv.width = v.videoWidth * k; cv.height = v.videoHeight * k; cx.drawImage(v, 0, 0, cv.width, cv.height); const im = cx.getImageData(0, 0, cv.width, cv.height), r = window.jsQR(im.data, im.width, im.height); t = r ? r.data : ''; } } } catch (e) {}
+    if (t) { const c = Y.readCode(t); if (c) { camOff(); say('찾았어요.'); buzz(30); if (await linkJoin(c)) return; if (draft === here) scanSheet(); return; } say('몇시끝의 QR이 아니에요.'); }
+    await new Promise(ok => setTimeout(ok, 180));
+  }
+}
+async function linkJoin(c) {
+  const r = await linkTry(c); if (typeof r === 'string') { toast((LINKERR[r] || LINKERR.other)[0]); return false; }
+  const got = `할 일 ${S.tasks.length}개, 측정 기록 ${S.sessions.length}개`; if (draft) draft.saved = true; closeSheet(); goTab('today'); toast(r.blank ? `연결됐어요. ${got}를 가져왔어요.` : `연결됐어요. 두 기기의 기록을 합쳤어요. ${got}`); return true;
+}
+function linkOff() { sync = null; clearTimeout(linkT); linkErr = ''; linkAt = linkDirty = 0; try { localStorage.removeItem(LINK); } catch (e) {} kvDel('sync'); delete S.link; persist(); }
+
 /* ================= 누르기 ================= */
 const val = id => { const e = $('#' + id); return e ? e.value.trim() : ''; };
-const renumber = ids => ids.forEach((id, i) => { task(id).o = i + 1; });
+const renumber = ids => ids.forEach((id, i) => { const t = task(id); if (t) t.o = i + 1; });
 const T5 = /^\d\d:\d\d$/;
 const A = {
   tab: e => goTab(e.v), close: closeSheet, done: e => complete(e.id), go: e => start({ taskId: e.id }), gosub: e => { const l = openOf(e.id); if (!l.length || (S.active && S.active.subjectId === e.id)) return start({ subjectId: e.id }); whichSheet(e.id, l); }, gosubj: e => start({ subjectId: e.id }),
   vday: e => dayRoutine(e.id, e.v), vskip: () => { const { id, k } = draft; closeSheet(); commit(() => { const d = day(k); (d.routines = d.routines || []).push(id); }, { undo: `${C.dateText(k)}에서 뺐어요.` }); },
   vedit: () => { const { id, k } = draft, r = S.routines.find(x => x.id === id); if (r) taskSheet({ ...fromRoutine(r, k, 0), id: null }, { rid: id }); },
   vback: e => { const id = draft.id; commit(() => { const d = day(e.v); d.routines = (d.routines || []).filter(x => x !== id); }); routineSheet(S.routines.find(x => x.id === id)); toast(`${C.dateText(e.v)}에 다시 넣었어요.`); },
+  link1: linkSheet, linkgo: linkGo, linkqr: qrSheet, linkscan: scanSheet,
+  linkcode: async () => { const c = Y.readCode(val('n1')); if (!c) return linkSay('코드가 맞지 않아요. mysi1.로 시작하는 글자를 모두 붙여넣어 주세요.'); camOff(); await linkJoin(c); },
+  linkcopy: async () => { try { await navigator.clipboard.writeText(Y.code(linkCfg())); toast('복사했어요. 다른 기기에 붙여넣은 뒤에는 지워 주세요.'); } catch (e) { toast('복사하지 못했어요.'); } },
+  linknow: async () => { linkHold = 0; if (await linkNow()) toast('맞췄어요.'); else toast((LINKERR[linkErr] || LINKERR.other)[0]); },
+  linkwipe: async () => { const c = draft.c, r = await linkTry({ ...c, fresh: true }); if (typeof r !== 'string') { closeSheet(); qrSheet(true); } },
+  linkoff: () => ask('이 기기 연결 끊기', '지금까지의 기록은 이 기기에 그대로 남아요. 다른 기기와 저장소에 있는 기록도 그대로예요. 앞으로 서로 맞추지 않을 뿐이에요.', '연결 끊기', () => { linkOff(); render(true); toast('연결을 끊었어요.'); }),
   edit: e => { const t = task(e.id); if (t) taskSheet(t); }, add: e => taskSheet({ date: e.v }), fold: e => { const f = S.settings.fold || (S.settings.fold = {}); if (f[e.id]) delete f[e.id]; else f[e.id] = 1; save(); render(); },
   gup: e => commit(() => { const g = [...C.groupsOn(S, today())], i = g.findIndex(x => x[0] === e.id), skip = x => x[1].every(t => t.done); let j = i + +e.v; while (g[j] && skip(g[j])) j += +e.v; if (i < 0 || !g[j]) return; const [x] = g.splice(i, 1); g.splice(j, 0, x); renumber([].concat(...g.map(y => y[1])).map(t => t.id)); }, { plan: true }),
   hide: () => { S.settings.hideDone = !S.settings.hideDone; save(); render(); }, order: () => { ordering = !ordering; render(); }, ai: () => { draft = null; aiSheet(1); }, carry: carrySheet, trim: trimSheet,
@@ -1034,6 +1165,8 @@ const A = {
   awcut: () => { const a = S.active, at = a.runFrom + draft.val * MIN; pause(at); closeSheet(); toast(`${C.clockText(at)}까지만 남겼어요.`); },
   aistep: e => { const t = $('#ain'); if (t && draft.kind === 'ai') draft.text = t.value; if (draft.kind !== 'ai') draft = { kind: 'ai', from: today(), to: today(), range: 'today', text: lastAi }; draft.step = +e.v; drawAi(); },
   aicopy: async () => { const ok = await copy(aiText()); toast(ok ? '복사했어요. AI에게 붙여넣고 답을 받아 오세요.' : '복사가 막혀 있어요. 미리 보기에서 직접 선택해 복사해 주세요.'); if (ok) step2(); },
+  aiform: async () => { const ok = await copy(C.planFormat(draft.from || today(), S.subjects).join('\n')); toast(ok ? '양식을 복사했어요. 내 지시문 맨 끝에 붙여 주세요.' : '복사가 막혀 있어요.'); },
+  aifix: async () => { const ok = await copy(C.fixPrompt((draft && draft.from) || today(), S.subjects)); toast(ok ? '복사했어요. AI와 나누던 대화에 붙여넣어 주세요.' : '복사가 막혀 있어요.'); },
   aishare: async () => { try { await navigator.share({ text: aiText() }); step2(); } catch (e) { if (e.name !== 'AbortError') A.aicopy(); } },
   aipaste: async () => { try { const t = await navigator.clipboard.readText(); if (!t.trim()) return toast('복사해 둔 글이 없어요.'); if ($('#ain')) $('#ain').value = t; } catch (e) { if ($('#ain')) $('#ain').focus(); toast('칸을 길게 눌러 붙여넣어 주세요.'); } },
   ainclear: () => { const i = $('#ain'); if (i) { i.value = ''; i.focus(); } },
@@ -1063,7 +1196,7 @@ const A = {
   wsave: () => { const b = val('n1'), g = val('n2'); if (T5.test(b)) S.settings.bed = b; if (T5.test(g)) S.settings.begin = g; if (draft.sn) S.ddays.push({ id: C.uid(), name: '수능', date: '2027-11-18', pin: true }); S.onboarded = true; save(); closeSheet(); },
   hue: e => { S.settings.hue = e.v; save(); theme(); buzz(8); render(); }, install: installSheet, update: () => { if (newSw) newSw.postMessage('update'); },
   export: async () => { const k = today(); if (await deliver(new Blob([JSON.stringify(S)], { type: 'application/json' }), `몇시끝_${k}.json`)) { S.settings.exported = k; save(); render(); } }, import: () => $('#file').click(),
-  wipe: () => ask('기록 모두 지우기', '할 일, 측정 기록, 설정이 모두 사라지고 되돌릴 수 없어요. 먼저 파일로 내보내 두는 걸 권해요.', '모두 지우기', async () => { S = C.fresh(); S.onboarded = true; clearTimeout(mirrorT); const ks = await kv('readonly', s => s.getAllKeys()).catch(() => []); for (const k of ks || []) await kvDel(k); save(); afterTimer(); toast('모두 지웠어요.'); render(); }),
+  wipe: () => ask(sync ? '이 기기의 기록 지우기' : '기록 모두 지우기', sync ? '이 기기에 있는 기록만 지우고 연결을 끊어요. 되돌릴 수 없어요. 다른 기기와 저장소에 있는 기록은 그대로예요.' : '할 일, 측정 기록, 설정이 모두 사라지고 되돌릴 수 없어요. 먼저 파일로 내보내 두는 걸 권해요.', sync ? '이 기기에서 지우기' : '모두 지우기', async () => { linkOff(); S = C.fresh(); S.onboarded = true; clearTimeout(mirrorT); const ks = await kv('readonly', s => s.getAllKeys()).catch(() => []); for (const k of ks || []) await kvDel(k); save(); afterTimer(); toast('모두 지웠어요.'); render(); }),
   askyes: () => { const f = draft.fn; closeSheet(); f(); }, card: () => shareCard(recKey), cardsave: () => { const k = draft.k; draft.c.toBlob(b => deliver(b, `몇시끝_${k}.png`)); }
 };
 let lastAi = '';
@@ -1073,6 +1206,7 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-a]')
 $('#sheet').addEventListener('input', e => {
   syncTask(e); const d = draft, t = e.target; if (!d) return;
   if (t.id === 'aw1') { wish = t.value; promptPv(); }
+  if (t.id === 'aw2') { S.coach = t.value.slice(0, 30000); clearTimeout(coachT); coachT = setTimeout(() => save(), 700); promptPv(); }
   if (t.id === 'aw') { d.val = +t.value; drawAway(); }
   if (t.dataset.mk && d.kind === 'mock') {
     const v = d.sc[t.dataset.id], k = t.dataset.mk, nm = subj(t.dataset.id).name; if (k === 'weak') v.weak = t.value; else if (t.value === '') delete v[k]; else v[k] = +t.value;
@@ -1099,7 +1233,7 @@ $('#view').addEventListener('change', async e => {
 $('#file').addEventListener('change', async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return; let s = null; try { s = C.normalize(JSON.parse(await f.text())); } catch (x) {}
   if (!s) return toast('몇시끝에서 내보낸 파일이 아니에요.');
-  ask('파일 불러오기', `할 일 ${s.tasks.length}개와 측정 기록 ${s.sessions.length}개가 들어 있어요. 지금 이 기기에 있는 내용은 이 파일로 바뀌어요.`, '불러오기', () => { const prev = JSON.stringify(S); S = s; S.active = null; S.onboarded = true; save(); theme(); afterTimer(); render(true); toast('불러왔어요.', '되돌리기', () => { S = C.normalize(JSON.parse(prev)); save(); theme(); render(true); }); });
+  ask('파일 불러오기', `할 일 ${s.tasks.length}개와 측정 기록 ${s.sessions.length}개가 들어 있어요. 지금 이 기기에 있는 내용은 이 파일로 바뀌어요.${sync ? ' 연결한 다른 기기에서도 바뀌어요.' : ''}`, '불러오기', () => { const prev = JSON.stringify(S), mark = S.link; S = s; if (mark) S.link = mark; else delete S.link; S.active = null; S.onboarded = true; save(); theme(); afterTimer(); render(true); toast('불러왔어요.', '되돌리기', () => { S = C.normalize(JSON.parse(prev)); save(); theme(); render(true); }); });
 });
 
 /* 순서 끌어서 바꾸기 */
@@ -1120,7 +1254,7 @@ function backAgain() { // 앱으로 돌아왔을 때
   const last = +ls.get('mysi.seen') || now(), a = S.active; touched = now();
   reconcile();
   const b = S.active, idle = !$('#sheet').open;
-  if (b && b.runFrom) {
+  if (b && b.runFrom && mine()) {
     const from = Math.max(last, b.runFrom), to = now(), gone = (to - from) / MIN;
     // 앱의 링크를 눌러 나갔다 왔으면 그 시간은 공부로 본다. 그 뒤로 드나드는 것도 이어 보는 중일 수 있어 따로 묻지 않는다.
     const viaLink = b.out && last >= b.out - 1000 && last - b.out < 60000;
@@ -1139,11 +1273,12 @@ function backAgain() { // 앱으로 돌아왔을 때
 let lastBeat = Date.now(), beat = 0, dayNow = '', touched = Date.now(), used1 = false;
 for (const ev of ['pointerdown', 'keydown']) document.addEventListener(ev, () => { touched = now(); used1 = true; }, true);
 function loop() {
+  linkPoll(); if (waking) { tick(); return; }
   if (document.visibilityState !== 'visible') { reconcile(); return; }
   reconcile(); tick(); const k = today();
   { // 2시간 동안 화면을 한 번도 만지지 않았으면 한 번 묻는다
     const a = S.active, d = draft, open = $('#sheet').open;
-    if (a && a.runFrom && !open) {
+    if (a && a.runFrom && !open && mine()) {
       const quiet = (now() - Math.max(touched, a.runFrom, a.asked || 0)) / MIN;
       if (a.mode.type === 'exam' ? examPast() >= 30 && quiet >= 30 : quiet >= 120) { a.asked = now(); save(); if (a.mode.type === 'exam') examSheet(); else awaySheet(Math.max(touched, a.runFrom), true); }
     } else if (a && a.runFrom && open && d && d.kind === 'away' && d.still && !d.dirty && Math.floor((now() - a.runFrom) / MIN) !== d.max) awaySheet(d.at, true);
@@ -1176,11 +1311,12 @@ function serviceWorker() {
   navigator.serviceWorker.addEventListener('message', e => { if (!S) return; if (e.data === 'cmds') readCmds(); else if (e.data === 'finish') { if (S.active) finish(); } else if (e.data === 'focus' && S.active) openFocus(); });
 }
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; if (S && tab === 'set') render(); });
-addEventListener('storage', e => { if (S && e.key === KEY && e.newValue) { try { const s = C.normalize(JSON.parse(e.newValue)); if (s) { S = s; theme(); render(); } } catch (x) {} } });
-document.addEventListener('visibilitychange', async () => { if (!S) return; if (document.visibilityState === 'hidden') { seen(); return; } await readCmds(); backAgain(); });
+addEventListener('storage', e => { if (S && e.key === KEY && e.newValue) { try { const s = C.normalize(JSON.parse(e.newValue)); if (s) { S = s; runWas = Y ? Y.core(S.active) : ''; theme(); render(); } } catch (x) {} } if (S && e.key === LINK) { linkLoad(); render(); } });
+document.addEventListener('visibilitychange', async () => { if (!S) return; if (document.visibilityState === 'hidden') { seen(); if (linkDirty) linkNow(); return; } await readCmds(); await linkWake(); backAgain(); });
+addEventListener('online', () => { if (S && sync) linkNow(); });
 
 (async () => {
-  S = await load(); theme(); serviceWorker(); await readCmds(); dayNow = today(); render(); backAgain(); setInterval(loop, 1000);
+  S = await load(); runWas = Y ? Y.core(S.active) : ''; linkLoad(); theme(); serviceWorker(); await readCmds(); dayNow = today(); if (sync) { lastHtml = ''; render(); setInterval(loop, 1000); await linkWake(); backAgain(); } else { render(); backAgain(); setInterval(loop, 1000); }
   const w = entry; if (w) { try { history.replaceState(null, '', location.pathname); } catch (e) {} }
   if (!S.onboarded && !w) welcome(); else if (w) { S.onboarded = true; go(w); }
   matchMedia('(prefers-color-scheme:dark)').addEventListener('change', theme);
