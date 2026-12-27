@@ -75,7 +75,7 @@
     out.sessions = ss = untangle(ss, out.active, L, R);
     // 반복 할 일은 날마다 기기마다 저절로 생긴다. 다른 기기가 이미 넣었다가 지운 것이면 되살리지 않는다.
     const TB = byId(b && b.tasks), TL = byId(l.tasks), TR = byId(r.tasks), used = new Set(ss.map(x => x.taskId)), put = (o, x) => (((o.days || {})[x.date] || {}).routines || []).includes(x.rid);
-    out.tasks = lists(b && b.tasks, l.tasks, r.tasks, later).filter(x => !(x.rid && !x.solo && !x.done && !TB.has(x.id) && !used.has(x.id) && ((TL.has(x.id) && !TR.has(x.id) && put(r, x)) || (TR.has(x.id) && !TL.has(x.id) && put(l, x)))))
+    out.tasks = lists(b && b.tasks, l.tasks, r.tasks, later).filter(x => !(x.rid && !x.solo && !x.range && !x.done && !TB.has(x.id) && !used.has(x.id) && ((TL.has(x.id) && !TR.has(x.id) && put(r, x)) || (TR.has(x.id) && !TL.has(x.id) && put(l, x)))))
       .map(x => x.done && x.amount && x.did !== x.amount ? { ...x, did: x.amount } : x);
     // 고정한 D-day는 하나만
     const pins = out.ddays.filter(x => x.pin); if (pins.length > 1) { const P = byId((later === 'l' ? l : r).ddays), keep = pins.find(x => { const y = P.get(x.id); return y && y.pin && !((byId(b && b.ddays).get(x.id) || {}).pin); }) || pins[0]; out.ddays = out.ddays.map(x => x.pin && x !== keep ? { ...x, pin: false } : x); }
@@ -96,8 +96,8 @@
     const pair = (k, sig) => { const M = new Map(r[k].map(x => [sig(x), x.id])); for (const x of l[k]) { const y = M.get(sig(x)); if (y) id.set(x.id, y); } };
     l = { ...l, subjects: l.subjects.filter(x => subj.has(x.id) || usedS.has(x.id)), tasks: l.tasks.map(x => ({ ...x, subjectId: S(x.subjectId) })), sessions: l.sessions.map(x => ({ ...x, subjectId: S(x.subjectId) })), routines: l.routines.map(x => ({ ...x, subjectId: S(x.subjectId) })), mocks: l.mocks.map(m => ({ ...m, scores: keys(m.scores) })), goals: keys(l.goals), active: l.active && { ...l.active, subjectId: S(l.active.subjectId) } };
     pair('ddays', x => tight(x.name) + x.date); pair('fixed', x => text([tight(x.name), x.start, x.end, x.date || null, (x.days || []).slice().sort()])); pair('routines', x => text([tight(x.title), x.days.slice().sort()])); pair('mocks', x => tight(x.name) + x.date);
-    pair('tasks', x => text([x.date, tight(x.title), S(x.subjectId)])); pair('sessions', x => x.s + '-' + x.e);
-    const I = x => id.get(x) || x, daily = new Map(r.tasks.filter(x => x.rid).map(x => [x.rid + x.date, x.id])); for (const x of l.tasks) if (x.rid && daily.has(I(x.rid) + x.date)) id.set(x.id, daily.get(I(x.rid) + x.date));
+    pair('tasks', x => text([x.date, tight(x.title), tight(x.range), S(x.subjectId)])); pair('sessions', x => x.s + '-' + x.e);
+    const I = x => id.get(x) || x, daily = new Map(r.tasks.filter(x => x.rid && !x.range).map(x => [x.rid + x.date, x.id])); for (const x of l.tasks) if (x.rid && !x.range && daily.has(I(x.rid) + x.date)) id.set(x.id, daily.get(I(x.rid) + x.date));
     l.subjects = l.subjects.map(x => ({ ...x, id: S(x.id) })); if (l.gone) l.gone = l.gone.map(x => ({ ...x, id: S(x.id) }));
     for (const k of DATA) l[k] = l[k].map(x => { const y = { ...x, id: I(x.id) }; if (y.taskId) y.taskId = I(y.taskId); if (y.rid) y.rid = I(y.rid); return y; });
     l.active = l.active && { ...l.active, taskId: l.active.taskId ? I(l.active.taskId) : null }; l.days = Object.fromEntries(Object.entries(l.days || {}).map(([k, v]) => [k, v.routines ? { ...v, routines: v.routines.map(I) } : v]));

@@ -91,7 +91,7 @@
     if (g.metric && !METRIC[g.metric]) delete g.metric; if (g.mode && !(isObj(g.mode) && ['free', 'pomo'].includes(g.mode.type))) delete g.mode; if (g.fold && !isObj(g.fold)) delete g.fold;
     for (const k of ['exported', 'nagged']) if (g[k] && !okDay(g[k])) delete g[k];
     s.tasks = list(s.tasks, x => okId(x.id) && text(x.title, 1) && okDay(x.date), t => {
-      t.title = text(t.title, 300); if (t.at && !okHm(t.at)) t.at = null; if (t.unit != null) t.unit = text(t.unit, 8); if (t.link != null) t.link = text(t.link, 2000);
+      t.title = text(t.title, 300); t.range = text(t.range, 300).trim(); if (!t.range) delete t.range; if (t.at && !okHm(t.at)) t.at = null; if (t.unit != null) t.unit = text(t.unit, 8); if (t.link != null) t.link = text(t.link, 2000);
       nums(refs(t, 'subjectId', 'rid'), { est: EST, amount: CNT, did: CNT, step: CNT, didMin: [0, 1e6], done: [1, MAX], moved: CNT, o: [-MAX, MAX] }); if (t.amount && !t.unit) t.unit = '개'; if (t.auto != null && !(t.est && (t.auto === 1 || t.auto === 2))) delete t.auto; // 1: 지난 기록으로 어림, 2: 처음이라 한 시간
       if (t.back) { const b = t.back; t.back = isObj(b) && okDay(b.date) ? { date: b.date, ...nums({ o: b.o, did: b.did, didMin: b.didMin }, { o: [-MAX, MAX], did: CNT, didMin: [0, 1e6] }), ...(b.run ? { run: cleanRun(b.run) } : {}) } : null; if (t.back) t.back.did = t.back.did || 0; }
       return t;
@@ -103,7 +103,7 @@
       const p = runs[runs.length - 1]; if (p && p.run === x.run && p.e === x.s && (p.taskId || null) === (x.taskId || null) && p.subjectId === x.subjectId) p.e = x.e; else runs.push(x);
     }
     s.sessions = runs;
-    s.routines = list(s.routines, x => okId(x.id) && text(x.title, 1) && weekdays(x.days).length, x => { x.days = weekdays(x.days); x.title = text(x.title, 300); if (x.at && !okHm(x.at)) x.at = null; if (x.unit != null) x.unit = text(x.unit, 8); return nums(refs(x, 'subjectId'), { est: EST, amount: CNT }); });
+    s.routines = list(s.routines, x => okId(x.id) && text(x.title, 1) && weekdays(x.days).length, x => { x.days = weekdays(x.days); x.title = text(x.title, 300); x.range = text(x.range, 300).trim(); if (!x.range) delete x.range; if (x.at && !okHm(x.at)) x.at = null; if (x.unit != null) x.unit = text(x.unit, 8); return nums(refs(x, 'subjectId'), { est: EST, amount: CNT }); });
     s.fixed = list(s.fixed, x => okId(x.id) && okHm(x.start) && okHm(x.end) && (okDay(x.date) || weekdays(x.days).length), x => { x.name = text(x.name, 40) || '일정'; x.days = weekdays(x.days); if (!okDay(x.date)) x.date = null; return x; });
     s.ddays = list(s.ddays, x => okId(x.id) && okDay(x.date), x => { x.name = text(x.name, 40) || 'D-day'; return x; });
     // 고정한 D-day가 없던 버전에서 왔으면 수능을 맨 위에 둔다
@@ -195,12 +195,22 @@
   }
   const DEFAULT_EST = 30, FIRST_EST = 60;
   // 시간을 적지 않은 일은 같은 이름의 일에 지난번까지 보통 얼마나 걸렸는지로 어림한다(최근 5번의 가운데 값, 5분 단위)
-  const nameKey = (sid, title) => (sid || '') + '|' + squash(title || '');
+  const bookName = title => { const a = squash(title || ''), b = a.replace(/(?:인강|강의|강좌)$/, ''); return b || a; }; // '신택스'와 '신택스 인강'은 같은 교재
+  const bookKey = (sid, title) => (sid || '') + '|' + bookName(title);
   function typicals(state, now) {
     const sp = spentMap(state, now), m = new Map(), from = now - 90 * 24 * HOUR;
-    for (const t of state.tasks) { const u = t.done > from ? sp.get(t.id) || 0 : 0; if (u < 5) continue; const k = nameKey(t.subjectId, t.title); if (!m.has(k)) m.set(k, []); m.get(k).push([t.done, u]); }
+    for (const t of state.tasks) { const u = t.done > from ? sp.get(t.id) || 0 : 0; if (u < 5) continue; const k = bookKey(t.subjectId, t.title); if (!m.has(k)) m.set(k, []); m.get(k).push([t.done, u]); }
     for (const [k, l] of m) { const v = l.sort((a, b) => b[0] - a[0]).slice(0, 5).map(x => x[1]).sort((a, b) => a - b), n = v.length; m.set(k, Math.min(900, Math.max(5, Math.round((n % 2 ? v[(n - 1) / 2] : (v[n / 2 - 1] + v[n / 2]) / 2) / 5) * 5))); }
-    return { get: (sid, title) => m.get(nameKey(sid, title)) || null };
+    return { get: (sid, title) => m.get(bookKey(sid, title)) || null };
+  }
+  // 교재별로 실제로 공부한 시간. 범위가 달라도 한 교재로 모은다. from, to를 주면 그 사이만
+  function byBook(state, now, from, to) {
+    const T = new Map(state.tasks.map(t => [t.id, t])), m = new Map();
+    for (const x of from == null ? live(state, now) : clip(live(state, now), from, to)) {
+      const t = T.get(x.taskId); if (!t) continue; const k = bookKey(t.subjectId, t.title), v = m.get(k) || { key: k, subjectId: t.subjectId || null, title: t.title, min: 0, ids: new Set() };
+      v.min += (x.e - x.s) / MIN; v.ids.add(t.id); m.set(k, v);
+    }
+    return [...m.values()].map(({ ids, ...v }) => ({ ...v, n: ids.size })).filter(v => v.min >= 1).sort((a, b) => b.min - a.min);
   }
   // need: 마지막으로 분량을 적은 뒤로 더 걸릴 시간, gone: 그 뒤로 흐른 시간
   function outlook(task, speed, used) {
@@ -840,7 +850,7 @@
     return out;
   }
   /* ---------- 요일 계획 ---------- */
-  // 앱에 들어가는 계획은 요일, 과목, 문제집이나 인강 이름 세 가지뿐이다. AI가 분량, 시간, 강 번호를 덧붙여도 이름만 남긴다.
+  // 두 가지를 읽는다. '요일 | 과목 | 교재'는 되풀이하는 계획이라 이름만 남기고, '날짜 | 과목 | 교재 | 학습 범위'는 범위를 적힌 그대로 남긴다.
   const ACT = '수강|필기|시청|듣기|풀기|풀이|암기|수행', QTY = '강|회독|회차|회|번|문항|문제|쪽|페이지|p|지문|세트|작품|요일치|일치|일차|개|편|단원|교시|차시|주차|챕터|테마|과|장|단어';
   const RX = { len: new RegExp('(^|\\s)약?\\s*' + LEN + '(?:\\s*(?:정도|동안|이상|이내|내외))?(?=\\s|$|[,+·/])', 'g'),
     clock: /(^|\s)(?:오전|오후|저녁|밤|아침)?\s*\d{1,2}(?::\d{2}|시(?:\s*(?:\d{1,2}분|반))?)\s*(?:[~\-–]\s*(?:오전|오후)?\s*\d{1,2}(?::\d{2}|시(?:\s*(?:\d{1,2}분|반))?))?(?:\s*(?:부터|까지|에))?(?=\s|$)/g,
@@ -854,12 +864,25 @@
     const tidy = x => x.replace(/\s+/g, ' ').replace(/^[\s\-–—~:：,.·+/→|"'“”‘’]+|[\s\-–—~:：,·+/→|"'“”‘’]+$/g, '').trim();
     s = tidy(s) || tidy(full); if (lec && s && !/인강|강의|강좌/.test(s)) s += ' 인강'; return s.slice(0, 60);
   }
+  // 이름과 범위를 한 칸에 이어 썼을 때 나누는 자리: '신택스 1강 CH0', '백건아 개념서 THEME 03', '엑셀러레이터 2요일치(비문학 2지문)'
+  const CUT = new RegExp('(?:^|\\s)(?:(?:제|총|각|약)?\\s*\\d+(?:\\s*[~∼\\-–,·]\\s*\\d+)*\\s*(?:' + QTY + ')(?:\\s*(?:분량|치|씩|까지|부터|이상|정도))?(?=\\s|$|[(（\\[,+·/:：.])|(?:THEME|CHAPTER|CHAP|CH|UNIT|DAY|PART|LESSON|STEP|SECTION|테마|챕터|단원|파트|유닛|데이|스텝|주제|회차|pp?)\\s*\\.?\\s*\\d|\\d+\\s*[~∼\\-–]\\s*\\d+|[(（\\[])', 'i');
+  // 범위에서는 아무것도 지우지 않는다. 이름에서 떼어 낸 것은 모두 범위로 간다
+  function splitName(raw, only) {
+    const full = String(raw || '').replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim(), tidy = x => x.replace(/^[\s\-–—:：,.→|]+|[\s\-–—:：,→|]+$/g, '').trim();
+    let m = full.match(/^([^:：→]{1,60}?)\s*(?:[:：→]|\s[-–—]\s)\s*(\S.*)$/); if (m && /[가-힣A-Za-z]{2}/.test(m[1]) && !CUT.test(m[1])) return { name: tidy(m[1]), range: m[2].trim() };
+    m = full.match(CUT); if (!m) return { name: full, range: '' };
+    if (only && (!m.index || !new RegExp('^\\s*(?:제|총)?\\s*\\d+(?:\\s*[~∼\\-–,·]\\s*\\d+)*\\s*(?:' + QTY + ')$', 'i').test(full.slice(m.index)))) return { name: full, range: '' }; // 범위 칸이 따로 있으면 이름은 그대로. '신택스 1강'처럼 끝에 붙은 것만 옮긴다
+    if (m.index > 0) return { name: tidy(full.slice(0, m.index)) || full, range: tidy(full.slice(m.index)) || full.slice(m.index).trim() };
+    const n = nameOnly(full).replace(/ 인강$/, x => full.includes(x.trim()) ? x : ''), at = full.indexOf(n); // '1강 몰딩 53~55번'
+    if (!n || n === full || at < 0) return { name: full, range: '' };
+    return { name: n, range: (full.slice(0, at) + ' ' + full.slice(at + n.length)).replace(/\s+/g, ' ').trim() };
+  }
   function parseWeek(text, ctx) {
-    const res = { items: [], fixed: [], ddays: [], mocks: [], skipped: [], asks: [] }, map = new Map();
+    const res = { items: [], dated: [], fixed: [], ddays: [], mocks: [], skipped: [], asks: [] }, map = new Map(), spell = new Map(), seen = new Set();
     text = String(text || '').replace(/\r/g, '').replace(/[\u200b\ufeff]/g, '').replace(/[｜│┃¦ǀ︱]/g, '|');
     const plainOf = x => x.replace(EMOJI, ' ').replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim();
     // '월', '월수금', '월~금', '매일', '12/28(월)'
-    const dayOf = x => { x = plainOf(x).replace(/[:：]$/, '').trim(); if (!x || x.length > 40) return null; if (/^(?:주중|평일)$/.test(x)) return [1, 2, 3, 4, 5]; if (/^(?:날마다|하루도 빠짐없이)$/.test(x)) x = '매일'; const d = readDays(x.replace(/\s+(?:및|와|과)\s+|(요일)(?:과|와)\s*/g, '$1,')); if (d) return d; const k = readDate(x, ctx.today); if (k) return [dowOf(k)]; const l = readDates(x, ctx.today); return l ? [...new Set(l.map(dowOf))] : null; };
+    const dayOf = x => { x = plainOf(x).replace(/[:：]$/, '').trim(); if (!x || x.length > 40) return null; if (/^(?:주중|평일)$/.test(x)) return [1, 2, 3, 4, 5]; if (/^(?:날마다|하루도 빠짐없이)$/.test(x)) x = '매일'; const d = readDays(x.replace(/\s+(?:및|와|과)\s+|(요일)(?:과|와)\s*/g, '$1,')); if (d) return d; const k = readDate(x, ctx.today); if (k) return { k: [k] }; const l = readDates(x, ctx.today) || (/[,·&]|\s및\s/.test(x) && x.split(/\s*(?:[,·&]|\s및\s)\s*/).map(y => readDate(y, ctx.today))); return l && l.length && l.every(Boolean) ? { k: l } : null; };
     // '국어 엑셀러레이터', '국어: 엑셀러레이터', '국어(문법) 특강'
     const split = (x, sect) => {
       x = plainOf(x); const m = x.match(/^\[?([^\s:：\]\-–—|(（]{1,12})\]?\s*(?:[(（]([^)）]{1,12})[)）])?\s*[:：\-–—]?\s*(.*)$/), h = m && matchSubject(m[1], ctx.subjects);
@@ -869,20 +892,39 @@
       for (const s of ctx.subjects) if ((ALIAS[s.name] || []).some(a => a.length > 1 && squash(x).includes(a))) return { subject: s.name, name: x, hit: false };
       return { subject: null, name: x, hit: false };
     };
-    const add = (days, subject, name, kind) => {
+    const official = subject => { const h = subject && matchSubject(subject, ctx.subjects); return h ? h.name : subject || null; };
+    // 같은 교재는 처음 적힌 이름으로 통일한다
+    const same = (subject, name) => { const k = bookKey(subject, name); if (!spell.has(k)) spell.set(k, name); return spell.get(k); };
+    const known = name => { const b = (ctx.books || []).find(b => bookName(b.name) === bookName(name)); return b ? b.subject : null; };
+    // 날짜별 계획 한 줄. 같은 날 같은 교재라도 범위가 다르면 따로 남긴다
+    const put = (keys, subject, name, range, more = {}) => {
+      name = String(name || '').replace(EMOJI, y => STAR.test(y) ? '' : ' ').replace(/\s+/g, ' ').trim(); range = String(range || '').replace(/\*\*|__|`/g, '').replace(/<br\s*\/?>/gi, ' ').replace(/\s+/g, ' ').trim(); if (/^[-–—]$/.test(range)) range = '';
+      if (more.kind && /인강|강의/.test(more.kind) && !/인강|강의|강좌/.test(name) && name) name += ' 인강';
+      subject = official(subject) || known(name); if (!name) name = subject || ''; if (!name || isOff(name) || /^(?:합계|총합|총|계|없음|휴무|x|-)$/i.test(name)) return false;
+      name = same(subject, name.slice(0, 60));
+      for (const date of keys.slice(0, 93)) { const k = [date, bookKey(subject, name), squash(range)].join('|'); if (seen.has(k)) continue; seen.add(k); res.dated.push({ date, subject, name, range: range.slice(0, 300), est: more.est || null, at: more.at || null, must: !!more.must }); }
+      return true;
+    };
+    const add = (days, subject, name, kind, range) => {
+      if (days && days.k) { const q = range ? splitName(name, true) : splitName(name); return put(days.k, subject, q.name, [q.range, range].filter(Boolean).join(' '), { kind }); }
       name = nameOnly(name, kind); if (name && matchSubject(name, ctx.subjects) && subject) name = squash(name) === squash(subject) ? '' : name;
       if (!name) name = subject || ''; if (!name || isOff(name) || /^(?:합계|총합|총|계|없음|휴무|x|-)$/i.test(name)) return false;
-      if (subject) { const h = matchSubject(subject, ctx.subjects); if (h) subject = h.name; }
-      const key = (subject || '') + '|' + squash(name).replace(/(?:인강|강의)$/, ''), old = map.get(key);
-      if (old) { old.days = [...new Set([...old.days, ...(days || [])])]; if (name.length > old.name.length) old.name = name; return true; }
-      const it = { days: [...(days || [])], subject: subject || null, name }; map.set(key, it); res.items.push(it); return true;
+      subject = official(subject); same(subject, name);
+      const key = bookKey(subject, name), old = map.get(key), note = it => { it.rs.push({ days: [...(days || [])], range: range || '' }); };
+      if (old) { old.days = [...new Set([...old.days, ...(days || [])])]; if (name.length > old.name.length) { old.name = name; spell.set(key, name); } note(old); return true; }
+      const it = { days: [...(days || [])], subject: subject || null, name, rs: [] }; note(it); map.set(key, it); res.items.push(it); return true;
     };
     const many = x => { let depth = 0, out = [''], s = x.replace(/<br\s*\/?>/gi, '\n'); for (const ch of s) { if (/[(（\[]/.test(ch)) depth++; if (/[)）\]]/.test(ch)) depth = Math.max(0, depth - 1); if (!depth && /[,，、\n+;]/.test(ch)) out.push(''); else out[out.length - 1] += ch; } return [].concat(...out.map(y => y.split(/\s+\/\s+/))).map(y => y.trim()).filter(y => y && !/^[-–—xX]$/.test(y)); };
     // 여러 개를 이어 쓴 칸. '엑셀러레이터, 손창빈 문법'은 둘, '수강+필기'는 하나
     const bits = x => { const l = many(x), out = []; for (const y of l) if (out.length && (new RegExp('^(?:' + ACT + ')$').test(y) || (!nameOnly(y).replace(/[\d\s]/g, '') || /^\d/.test(y) && !/[가-힣A-Za-z]{2,}/.test(nameOnly(y))))) out[out.length - 1] += ' ' + y; else out.push(y); return out; };
-    const HEADW = /^(?:요일|날짜|과목|영역|이름|내용|교재|문제집|인강|강의|교재.{0,8}|문제집.{0,10}|할\s*일|계획|학습.{0,6}|공부.{0,6}|구분|종류|비고|메모|시간|예상.{0,4}|필수|시작.{0,4}|분량)$/, KIND = /^(?:문제집|교재|인강|강의|개념서|기출|책)$/;
+    const chunks = x => { const out = []; for (const y of many(x)) if (!out.length || (split(y, null).hit && split(y, null).name)) out.push(y); else out[out.length - 1] += ', ' + y; return out; };
+    const each = (when, x) => when && when.k ? chunks(x) : bits(x);
+    const HEADW = /^(?:요일|날짜|일자|과목|영역|이름|내용|교재|문제집|인강|강의|교재.{0,8}|문제집.{0,10}|할\s*일|계획|학습.{0,6}|공부.{0,6}|구분|종류|비고|메모|시간|예상.{0,4}|필수|시작.{0,4}|분량|(?:공부|학습|오늘)?\s*범위|진도|세부.{0,6}|상세.{0,6}|단원|챕터|강좌.{0,6})$/, KIND = /^(?:문제집|교재|인강|강의|개념서|기출|책)$/;
     const MARK = /^(?:o|○|◯|●|◎|v|✓|✔|✅|☑|■|1)\ufe0f?$/i, other = [];
-    let cur = null, sect = null, prev = null, grid = null, fence = false;
+    // 제목 줄이 있는 표는 제목을 보고 칸을 고른다
+    const ROLE = [['when', /^(?:날짜|일자|요일)$/], ['subject', /^(?:과목|영역)$/], ['range', /범위|진도|분량|단원|챕터|세부|상세|내용|할\s*일/], ['name', /교재|문제집|인강|강의|강좌|이름|^책$/], ['est', /시간|예상/], ['must', /필수/], ['at', /^시작/], ['kind', /구분|종류/], ['memo', /비고|메모/]];
+    const roles = c => { const o = {}; c.forEach((x, i) => { const r = ROLE.find(r => r[1].test(x)); if (r && o[r[0]] == null) o[r[0]] = i; }); if (o.name == null && o.range != null) { o.name = o.range; delete o.range; } return o.name != null && o.subject != null ? { ...o, n: c.length } : null; };
+    let cur = null, sect = null, prev = null, grid = null, fence = false, cols = null;
     for (const raw of text.split('\n')) {
       let l = raw.trim(); if (/^```/.test(l)) { fence = !fence; continue; } if (!l) { grid = null; prev = null; continue; } if (/^[\s|:\-=*_+─—]+$/.test(l)) continue;
       const bullet = /^(?:[-*•▪·◦‣]|\d{1,2}[.)]|[☐□◻⬜✅])\s+/.test(l), sharp = /^#/.test(l), bold = /^\*\*[^*]+\*\*\s*[:：]?$/.test(l.replace(/^[-*•]\s+/, ''));
@@ -894,13 +936,38 @@
         const dc = c.map(x => dayOf(x)), nd = dc.filter(Boolean).length, sc = c.map(x => matchSubject(plainOf(x), ctx.subjects)), ns = sc.filter(Boolean).length;
         if (nd >= 2 && c.every((x, i) => dc[i] || !x || HEADW.test(plainOf(x)) || (!i && plainOf(x).length <= 6))) { grid = { days: dc, head: c.map(plainOf) }; continue; }
         if (ns >= 2 && !nd && c.every((x, i) => sc[i] || !x || HEADW.test(plainOf(x)))) { grid = { subs: sc }; continue; }
-        if (!nd && !ns && c.filter(x => HEADW.test(plainOf(x))).length >= Math.min(2, c.length)) { grid = null; continue; }
+        if (!nd && !ns && c.filter(x => HEADW.test(plainOf(x))).length >= Math.min(2, c.length)) { grid = null; cols = roles(c.map(plainOf)); continue; }
         if (grid && grid.days) {
           const side = c.filter((x, i) => !grid.days[i]).map(plainOf).filter(Boolean), si = side.findIndex(x => matchSubject(x, ctx.subjects)), rs = si >= 0 ? matchSubject(side[si], ctx.subjects).name : null, rn = side.filter((x, i) => i !== si && !KIND.test(x) && !/^\d{1,2}(?:\s*교시)?$/.test(x) && !readRange(x) && !HEADW.test(x) && !/^(?:오전|오후|저녁|아침|밤)$/.test(x)).join(' '), kind = side.find(x => KIND.test(x)); let any = false;
-          c.forEach((x, i) => { if (!grid.days[i] || !x || /^[-–—xX×✕✖❌]$/.test(x)) return; if (MARK.test(plainOf(x) || x)) { any = add(grid.days[i], rs, rn || rs || '', kind) || any; return; } if (readDuration(plainOf(x)) && rn) { any = add(grid.days[i], rs, rn, kind) || any; return; } for (const b of bits(x)) { const q = split(b, null); any = add(grid.days[i], q.subject || rs, q.subject && q.hit ? q.name : (rn ? rn + ' ' : '') + q.name, kind) || any; } });
+          c.forEach((x, i) => { if (!grid.days[i] || !x || /^[-–—xX×✕✖❌]$/.test(x)) return; if (MARK.test(plainOf(x) || x)) { any = add(grid.days[i], rs, rn || rs || '', kind) || any; return; } if (readDuration(plainOf(x)) && rn) { any = add(grid.days[i], rs, rn, kind) || any; return; } if (rn && !split(x, null).hit && (grid.days[i].k || CUT.test(' ' + plainOf(x)))) { any = add(grid.days[i], rs, rn, kind, plainOf(x)) || any; return; } for (const b of each(grid.days[i], x)) { const q = split(b, null); any = add(grid.days[i], q.subject || rs, q.subject && q.hit ? q.name : (rn ? rn + ' ' : '') + q.name, kind) || any; } });
           if (!any && side.length && c.some((x, i) => grid.days[i] && x && !/^[-–—xX]$/.test(x))) res.skipped.push(raw.trim()); continue;
         }
-        if (grid && grid.subs) { const d = dayOf(c[0]) || cur; c.forEach((x, i) => { if (grid.subs[i] && x && !/^[-–—xX]$/.test(x)) for (const b of bits(x)) add(d, grid.subs[i].name, b); }); continue; }
+        if (grid && grid.subs) { const d = dayOf(c[0]) || cur; c.forEach((x, i) => { if (grid.subs[i] && x && !/^[-–—xX]$/.test(x)) for (const b of each(d, x)) add(d, grid.subs[i].name, b); }); continue; }
+        // 날짜 | 과목 | 교재 | 학습 범위
+        const dk = dc.findIndex(x => x && x.k), empty0 = !plainOf(c[0] || '') || /^(?:["〃″”]|상동|위와\s*같음)$/.test(plainOf(c[0] || '')), when = dk >= 0 && dk <= 2 ? dc[dk] : dc[0] ? null : empty0 && prev ? (prev.k ? prev : null) : cur && cur.k ? cur : null;
+        if (!when && !dc[0] && c.length > 2 && /^(?:\d{2,4}\s*[-./년]\s*)?\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?(?:\s|[(（]|$)/.test(plainOf(c[0] || ''))) { res.skipped.push(raw.trim()); continue; } // 달력에 없는 날짜
+        if (when) {
+          if (dk >= 0) prev = when; const R = cols && cols.n === c.length ? cols : null, l = [], more = {}; let subject = null, name = '', range = '';
+          c.forEach((x, i) => {
+            const p = plainOf(x), t = x.replace(/\*\*|__|`/g, '').replace(/<br\s*\/?>/gi, ' ').trim(); if (i === dk || (R && (R.memo === i || R.when === i)) || !p || /^(?:["〃″”]|상동|위와\s*같음|[-–—])$/.test(p)) return;
+            if (dk >= 0 && !l.length && !subject && Array.isArray(dc[i]) && !sc[i]) return; // 날짜 옆에 따로 적은 요일
+            if (R && R.subject === i) { subject = p; return; } if (R && R.name === i) { name = t; return; } if (R && R.range === i) { range = t; return; }
+            if (l.length >= (R ? 0 : 1) && (l.length >= 2 || R || !sc[l[0].i])) { // 이름 뒤쪽 칸: 시간, 시각, 필수가 아니면 모두 범위
+              const u = readDuration(p), k = /\d:\d\d/.test(p) && readRange(p.replace(/필수(?:\s*과제)?|시작(?:\s*시각)?|부터|[()（）]/g, ' ').trim());
+              if (k) { more.at = k.start; if (/필수/.test(p)) more.must = true; return; } if (u && l.length >= 2 || u && R) { more.est = u; return; } if (/^(?:필수(?:\s*과제)?|꼭|⭐|★)$/.test(p) || STAR.test(x) && !p) { more.must = true; return; } if (KIND.test(p) && l.length >= 2) { more.kind = p; return; }
+            }
+            l.push({ p, t, i });
+          });
+          if (!R) {
+            const q = l.length ? split(l[0].p, null) : null; let rest = l.map(x => x.t);
+            if (q && q.hit && (!q.name || (l.length > 1 && l[0].p.length <= 24))) { // 과목 칸. '국어(문법)', '영어 신택스'처럼 이어 썼으면 나머지는 이름으로
+              subject = q.subject; rest = rest.slice(1); if (q.name) { if (!rest.length || l[1].p.search(CUT) === 0) name = q.name; else rest[0] = squash(rest[0]).includes(squash(q.name)) ? rest[0] : q.name + ' ' + rest[0]; }
+            } else if (!sect && (rest.length > 2 || (rest.length === 2 && l[1].p.search(CUT) !== 0 && !known(l[0].p))) && /^[^\d,+]{1,10}$/.test(l[0].p)) { subject = l[0].p; rest = rest.slice(1); } // 앱에 아직 없는 과목
+            if (!name) name = rest.shift() || ''; range = rest.join(' ');
+          } else range = [range, ...l.map(x => x.t)].filter(Boolean).join(' ');
+          const s0 = subject || sect, q = s0 || !name ? { subject: s0, name } : split(name, null), z = splitName(q.name, !!range);
+          if (!put(when.k, q.subject, z.name, [z.range, range].filter(Boolean).join(' '), more) && !isOff(name) && !isOff(subject || '')) res.skipped.push(raw.trim()); continue;
+        }
         let days = null, subject = null, pre = '', kind = '', blank = false; const rest = [];
         c.forEach((x, i) => {
           const p = plainOf(x); if (!p || /^(?:["〃″”]|상동|위와\s*같음|[-–—])$/.test(p)) { if (!i) blank = true; return; }
@@ -909,8 +976,8 @@
           if (readDuration(p) || readRange(p) || (rest.length && (isMust(p) || isNo(p))) || /^\d{1,3}$/.test(p) || /^필수(?:\s|$)/.test(p)) return; if (rest.length && KIND.test(p)) { kind = p; return; } rest.push(x);
         });
         if (!subject && rest.length > 1 && /^[^\d,+]{1,8}$/.test(plainOf(rest[0]))) subject = plainOf(rest.shift());
-        if (!days) days = blank && prev ? prev : cur; else prev = days; let ok = false; const s0 = subject || sect;
-        for (const b of rest.length ? bits(rest[0]) : [pre || s0 || '']) { const q = s0 ? { subject: s0, name: b } : split(b, null), n = pre && rest.length && !squash(b).includes(squash(pre)) ? pre + ' ' + q.name : q.name; ok = add(days, q.subject, n, kind) || ok; }
+        if (!days) days = blank && prev ? prev : cur; else prev = days; let ok = false; const s0 = subject || sect, tail = rest.slice(1).map(plainOf).filter(x => !KIND.test(x)).join(' '); // 요일 줄에 범위까지 적었으면
+        for (const b of rest.length ? bits(rest[0]) : [pre || s0 || '']) { const q = s0 ? { subject: s0, name: b } : split(b, null), n = pre && rest.length && !squash(b).includes(squash(pre)) ? pre + ' ' + q.name : q.name; ok = add(days, q.subject, n, kind, tail) || ok; }
         if (!ok && !rest.some(x => isOff(plainOf(x))) && !isOff(subject || '')) res.skipped.push(raw.trim()); continue;
       }
       grid = null; const p = plainOf(l), bare = p.replace(/\s*[:：]\s*$/, '').trim(); if (!p) continue;
@@ -921,62 +988,91 @@
       // 과목 제목
       const hs = matchSubject(bare, ctx.subjects); if (hs && !(bullet && cur && !/[:：]$/.test(p))) { sect = hs.name; if (sharp && !cur) cur = null; continue; }
       // '월수금: 국어 엑셀러레이터, 영어 V단어28'
-      if ((m = p.match(/^(.{1,24}?)\s*[:：→]\s*(.+)$/)) && (d = dayOf(m[1]))) { let s = sect; for (const b of bits(m[2])) { const q = split(b, null); if (q.hit) s = q.subject; add(d, q.subject || s, q.name); } continue; }
-      if ((m = p.match(/^(\S{1,12})\s*(?:[-–—]\s*|\s)(.+)$/)) && (d = dayOf(m[1]))) { const l2 = bits(m[2]).map(b => split(b, sect)); if (l2.some(q => q.subject)) { let s = sect; for (const q of l2) { if (q.hit) s = q.subject; add(d, q.subject || s, q.name); } continue; } }
+      if ((m = p.match(/^(.{1,24}?)\s*[:：→]\s*(.+)$/)) && (d = dayOf(m[1]))) { let s = sect; for (const b of each(d, m[2])) { const q = split(b, null); if (q.hit) s = q.subject; add(d, q.subject || s, q.name); } continue; }
+      if (((m = p.match(/^((?:\d{2,4}\s*[-./년]\s*)?\d{1,2}\s*[-./월]\s*\d{1,2}\s*일?\s*(?:[(（][월화수목금토일][)）]|[월화수목금토일]요일)?)\s*[-–—,]?\s*(.+)$/)) && (d = dayOf(m[1]))) || ((m = p.match(/^(\S{1,12})\s*(?:[-–—]\s*|\s)(.+)$/)) && (d = dayOf(m[1])))) { const l2 = each(d, m[2]).map(b => split(b, sect)); if (l2.some(q => q.subject)) { let s = sect; for (const q of l2) { if (q.hit) s = q.subject; add(d, q.subject || s, q.name); } continue; } }
       // '국어 엑셀러레이터: 월~금', '국어 엑셀러레이터 (월수금)'
-      m = null; for (const x of p.matchAll(/\s*[:：→(（]\s*|\s+[-–—]\s+|\s+/g)) { const a = p.slice(0, x.index), z = p.slice(x.index + x[0].length).replace(/\s*[)）]$/, ''); if (a && z.length <= 24 && !dayOf(a) && (d = dayOf(z)) && (z.length > 1 || /[:：→(（\-–—]/.test(x[0]))) { m = a; break; } }
-      if (m) { let s = sect; for (const b of bits(m)) { const q = split(b, sect && !cur ? sect : null); if (q.hit) s = q.subject; add(d, q.subject || s, q.name); } continue; }
+      m = null; if (!(cur && cur.k)) for (const x of p.matchAll(/\s*[:：→(（]\s*|\s+[-–—]\s+|\s+/g)) { const a = p.slice(0, x.index), z = p.slice(x.index + x[0].length).replace(/\s*[)）]$/, ''); if (a && z.length <= 24 && !dayOf(a) && (d = dayOf(z)) && (z.length > 1 || /[:：→(（\-–—]/.test(x[0]))) { m = a; break; } }
+      if (m) { let s = sect; for (const b of each(d, m)) { const q = split(b, sect && !cur ? sect : null); if (q.hit) s = q.subject; add(d, q.subject || s, q.name); } continue; }
       if (/(?:[요다까죠]|세요|니다)[.!~]*$/.test(p) || p.length > 90 || /^(?:총|합계|팁|참고|주의|메모)(?:\s|[:：])/.test(p)) continue;
-      const q = split(p, sect); if ((bullet || fence || cur || sect) && (q.subject || (cur && bullet))) { let s = q.subject; for (const b of bits(p)) { const z = split(b, null); if (z.hit) s = z.subject; else if (!s) s = z.subject || sect; add(cur, z.hit ? z.subject : sect || s, z.name); } }
+      const q = split(p, sect); if ((bullet || fence || cur || sect) && (q.subject || (cur && bullet))) { let s = q.subject; for (const b of each(cur, p)) { const z = split(b, null); if (z.hit) s = z.subject; else if (!s) s = z.subject || sect; add(cur, z.hit ? z.subject : sect || s, z.name); } }
     }
     if (other.length) { const r = parsePlan(other.join('\n'), ctx); res.fixed = r.fixed; res.ddays = r.ddays; res.mocks = r.mocks; res.skipped.push(...r.skipped); }
     // 요일도 과목도 찾지 못했으면 예전 방식으로 읽어서 이름만 남긴다
-    if (!res.items.length && !other.length && !res.asks.length) {
-      const r = parsePlan(text, ctx), dated = /\d{1,2}\s*[/월.-]\s*\d{1,2}|요일|매일|평일|주말|오늘|내일/.test(text);
-      for (const t of r.tasks) add(dated ? [dowOf(t.date)] : null, t.subject, t.title); for (const t of r.routines) add(t.days, t.subject, t.title);
+    if (!res.items.length && !res.dated.length && !other.length && !res.asks.length) {
+      const r = parsePlan(text, ctx), on = /\d{1,2}\s*[/월.-]\s*\d{1,2}|오늘|내일/.test(text), dated = /요일|매일|평일|주말/.test(text);
+      for (const t of r.tasks) add(on ? { k: [t.date] } : dated ? [dowOf(t.date)] : null, t.subject, t.title); for (const t of r.routines) add(t.days, t.subject, t.title);
       res.fixed = r.fixed; res.ddays = r.ddays; res.mocks = r.mocks; res.skipped.push(...r.skipped); res.asks = r.asks;
     }
+    // 요일 줄에 범위까지 적은 것: 어느 줄이나 범위가 같으면 늘 하는 분량, 요일마다 다르면 돌아오는 그 요일의 진도
+    for (const x of [...res.items]) {
+      const l = x.rs.filter(r => r.range), kinds = new Set(l.map(r => squash(r.range))); delete x.rs; if (!l.length) continue;
+      if (kinds.size === 1) { x.range = l[0].range; continue; }
+      for (const r of l) for (const d of r.days) put([addDays(ctx.today, (d - dowOf(ctx.today) + 7) % 7)], x.subject, x.name, r.range);
+      x.days = x.days.filter(d => !l.some(r => r.days.includes(d))); if (!x.days.length) res.items.splice(res.items.indexOf(x), 1);
+    }
+    res.dated.forEach((x, i) => { x.i = i; }); res.dated.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : a.i - b.i).forEach(x => { delete x.i; });
     for (const x of res.items) x.days.sort((a, b) => (a + 6) % 7 - (b + 6) % 7);
     return res;
   }
-  const weekText = l => l.map(x => `${x.days.length === 7 ? '매일' : x.days.map(d => DOW[d]).join('')} | ${x.subject || '기타'} | ${x.name}`);
+  const weekText = l => l.map(x => `${x.days.length === 7 ? '매일' : x.days.map(d => DOW[d]).join('')} | ${x.subject || '기타'} | ${x.name}${x.range ? ' | ' + x.range : ''}`);
+  const datedText = l => l.map(x => `${x.date} | ${x.subject || '기타'} | ${x.name}${x.range ? ' | ' + x.range : ''}`);
   function context(state, now) {
     const st = state.settings, today = dayKey(now, st.startHour), pc = pace(state, now), L = [];
     L.push('[내 상황]', `- 오늘: ${short(today)}, 지금 ${hm(now)}`, `- 공부 가능 시간: ${st.begin}~${st.bed}${pc.rest ? `, ${pc.work}분 공부하고 ${pc.rest}분 쉼${pc.pomo ? '(뽀모도로)' : st.restAuto && habit(state, now) ? '(실제 기록 평균)' : ''}` : ''}`, `- 과목: ${state.subjects.map(s => s.name).join(', ')}`);
     for (const f of state.fixed) if (!f.date || f.date >= today) L.push(`- 공부 못 하는 시간: ${f.date ? short(f.date) : daysText(f.days)} ${f.start}~${f.end} ${f.name}`);
     for (const d of state.ddays.filter(d => d.date >= today).sort((a, b) => a.date < b.date ? -1 : 1)) L.push(`- D-${diffDays(today, d.date)}: ${d.name} (${d.date})`);
-    if (state.routines.length) L.push('', '[지금 앱에 있는 요일 계획]', ...weekText(state.routines.map(r => ({ days: r.days, subject: (state.subjects.find(x => x.id === r.subjectId) || {}).name, name: r.title }))), '');
+    if (state.routines.length) L.push('', '[지금 앱에 있는 요일 계획]', ...weekText(state.routines.map(r => ({ days: r.days, subject: (state.subjects.find(x => x.id === r.subjectId) || {}).name, name: r.title, range: r.range }))), '');
     for (const m of mocksBy(state).slice(-2)) L.push(`- 모의고사 ${m.date} ${m.name}: ` + mockCells(state, m).join(' / '));
     for (const s of state.subjects) { const w = whys(state, s.id, 3); if (w.all >= 2) L.push(`- ${s.name} 틀린 이유(최근 3번): ${w.list.map(([k, n]) => `${k} ${n}개`).join(', ')}`); }
     return L;
   }
-  // 앱이 글자 그대로 읽는 양식. 요일, 과목, 이름 세 칸뿐이다.
-  const weekFormat = subjects => { const S = subjects && subjects.length ? subjects.map(s => s.name) : ['국어', '수학', '영어'], a = S[0], b = S[1] || a, c = S[2] || a; return ['[출력 양식] 앱이 한 글자씩 그대로 읽어. 아래를 정확히 지켜.',
-    '코드 블록 하나에만, 한 줄에 하나씩. 모든 줄은 칸이 3개고 세로줄 | 이 2개야.', '', '요일 | 과목 | 문제집이나 인강 이름', '',
-    '1. 요일: 월, 화, 수, 목, 금, 토, 일. 같은 것을 여러 요일에 하면 월수금처럼 붙여 쓰고, 날마다 하면 매일.',
-    `2. 과목: ${S.join(', ')} 가운데 하나를 그대로.`,
-    '3. 이름: 문제집이나 인강 이름만. 인강이면 이름 뒤에 인강을 붙여. 한 칸에 하나만 쓰고, 두 개면 줄을 나눠.', '',
-    '쓰지 마: 날짜, 시간, 분량, 강 번호, 쪽수, 문제 번호, 필수 표시, 공부 방법, 학원, 식사, 쉬는 시간, 제목 줄.', '',
-    '보기', '```', `월화수목금 | ${a} | 기출문제집`, `월수금 | ${b} | 개념 인강`, `매일 | ${c} | 단어장`, '```', '보기는 모양만 보여 주는 거야. 보기에 있는 이름은 옮겨 적지 마.']; };
-  const WEEK_END = '질문하지 말고 바로 써. 정해 둔 계획이 하나도 없을 때만 무엇을 쓰는지 물어봐.';
-  const weekPrompt = (state, wish) => ['공부 계획을 앱에 넣을 거야. 앱에는 요일, 과목, 문제집이나 인강 이름만 들어가. 지금까지 정한 계획에서 그 세 가지만 뽑아서 아래 양식으로 적어 줘.', ...(wish && wish.trim() ? ['', '[쓰는 문제집과 인강]', wish.trim()] : []), '', ...weekFormat(state.subjects), '', WEEK_END].join('\n');
-  const fixPrompt = state => ['방금 준 답을 앱이 읽지 못했어. 내용은 그대로 두고 아래 양식으로만 다시 써 줘. 코드 블록 밖에는 아무 말도 쓰지 마.', '', ...weekFormat(state.subjects)].join('\n');
+  // 앱이 글자 그대로 읽는 양식. 날마다 범위가 달라지는 줄은 네 칸, 되풀이하는 줄은 세 칸
+  const LAST = '보기는 모양만 보여 주는 거야. 보기에 있는 이름과 범위는 옮겨 적지 마.';
+  const planFormat = (subjects, from) => { const S = subjects && subjects.length ? subjects.map(s => s.name) : ['국어', '수학', '영어'], a = S[0], b = S[1] || a, c = S[2] || a, d1 = from, d2 = addDays(from, 1); return ['[출력 양식] 앱이 한 글자씩 그대로 읽어. 아래를 정확히 지켜.',
+    '코드 블록 하나에만, 한 줄에 하나씩. 줄은 두 가지고 섞어 써도 돼.', '',
+    '① 날마다 할 범위가 달라지는 것 (칸 4개, 세로줄 3개)', '날짜 | 과목 | 교재·인강 이름 | 학습 범위', '',
+    '② 범위 없이 요일마다 되풀이하는 것 (칸 3개, 세로줄 2개)', '요일 | 과목 | 교재·인강 이름', '',
+    `- 날짜: ${d1} 모양으로 모든 줄에 다 써.`,
+    '- 요일: 월, 화, 수, 목, 금, 토, 일. 여러 요일이면 월수금처럼 붙여 쓰고, 날마다 하면 매일.',
+    `- 과목: ${S.join(', ')} 가운데 하나를 그대로.`,
+    '- 교재·인강 이름: 이름만. 강 번호나 쪽수는 범위 칸에 써. 같은 교재는 모든 줄에서 글자까지 똑같이 써. 앱이 이 이름으로 공부 시간을 모아.',
+    '- 학습 범위: 그날 할 강, 단원, 쪽, 문제 번호를 구체적으로. 이 칸 안에서는 | 를 쓰지 마.',
+    '- 같은 날 같은 교재를 범위를 나눠서 하면 줄도 나눠.',
+    '- 같은 교재를 ①과 ②에 둘 다 써도 돼. 앱이 하나로 합쳐.',
+    '- ②를 쓸 때는 바뀐 것만이 아니라 계속할 것까지 모두 써. 앱이 요일 계획을 통째로 바꿔.',
+    '- 쓰지 마: 예상 시간, 필수 표시, 공부 방법, 학원, 식사, 쉬는 시간, 합계, 제목 줄.', '',
+    '보기', '```', `${d1} | ${b} | 개념 인강 | 1강 지수와 로그`, `${d1} | ${c} | 구문 교재 | 1~2과`, `${d2} | ${b} | 개념 인강 | 2강 로그함수`, `월수금 | ${a} | 기출문제집`, `매일 | ${c} | 단어장`, '```', LAST]; };
+  const PLAN_END = '교재의 목차나 강의 수를 몰라서 범위를 정할 수 없으면 지어내지 말고, 계획 대신 질문만 3개까지 써. 다 알면 질문하지 말고 바로 써.';
+  const span = (from, days) => { const to = addDays(from, days - 1), L = [`[기간] ${short(from)}부터 ${short(to)}까지`]; L.push(days <= 7 ? '날짜와 요일: ' + Array.from({ length: days }, (_, i) => short(addDays(from, i))).join(', ') : '월요일: ' + Array.from({ length: days }, (_, i) => addDays(from, i)).filter(k => dowOf(k) === 1).join(', ')); return L; };
+  // 앱이 재서 알게 된 것: 한 번에 걸리는 시간, 어디까지 했는지, 못 끝낸 범위
+  function progressLines(state, now) {
+    const today = dayKey(now, state.settings.startHour), T = typicals(state, now), nm = id => (state.subjects.find(x => x.id === id) || (state.gone || []).find(x => x.id === id) || {}).name || '기타', L = [], books = new Map();
+    for (const t of state.tasks) { const k = bookKey(t.subjectId, t.title), v = books.get(k) || { t, last: null, at: 0 }; if (t.done && t.range && t.done > v.at) { v.at = t.done; v.last = t; } if (t.date >= addDays(today, -21) || t.done > now - 21 * 24 * HOUR) v.live = true; books.set(k, v); }
+    for (const v of [...books.values()].filter(v => v.live).slice(-25)) { const m = T.get(v.t.subjectId, v.t.title), bits = [m && `한 번에 보통 ${dur(m)}`, v.last && `마지막으로 끝낸 범위 ${v.last.range} (${v.last.date})`].filter(Boolean); if (bits.length) L.push(`- ${nm(v.t.subjectId)} ${v.t.title}: ${bits.join(', ')}`); }
+    const left = state.tasks.filter(t => t.range && !t.done && !t.dropped && t.date <= today).sort((a, b) => a.date < b.date ? -1 : 1).slice(-30), next = state.tasks.filter(t => t.range && !t.done && t.date > today).length;
+    const row = t => '- ' + datedText([{ date: t.date, subject: nm(t.subjectId), name: t.title, range: t.range }])[0];
+    return [...(L.length ? ['', '[앱이 실제로 재서 안 것]', ...L] : []), ...(left.length ? ['', '[아직 못 끝낸 범위] 새 계획에 다시 넣어 줘.', ...left.map(row)] : []), ...(next ? ['', `앞으로의 범위 ${next}개가 앱에 이미 있어. 같은 기간을 새로 짜면 같은 교재의 범위는 새것으로 바뀌어.`] : [])];
+  }
+  const planPrompt = (state, now, o = {}) => { const from = o.from || addDays(dayKey(now, state.settings.startHour), 1), days = o.days || 7, w = (o.wish || '').trim(); return [
+    '공부 계획을 앱에 넣을 거야. 네가 정할 것은 공부할 날짜, 과목, 교재, 그날의 학습 범위야. 걸리는 시간은 앱이 직접 재서 배우니까 적지 마. 이 대화에서 이미 정한 계획이 있으면 그대로 옮기고, 없으면 새로 짜 줘.', '', ...span(from, days), ...(w ? ['', '[쓰는 교재와 인강, 목표]', w] : []),
+    '', ...context(state, now).filter(x => !/^- 모의고사 |틀린 이유/.test(x)), ...progressLines(state, now), '', ...planFormat(state.subjects, from), '', PLAN_END].join('\n').replace(/\n{3,}/g, '\n\n'); };
+  const fixPrompt = (state, now) => ['방금 준 답을 앱이 읽지 못했어. 내용은 그대로 두고 아래 양식으로만 다시 써 줘. 학습 범위는 하나도 빼지 마. 코드 블록 밖에는 아무 말도 쓰지 마.', '', ...planFormat(state.subjects, addDays(dayKey(now, state.settings.startHour), 1))].join('\n');
   // 부탁한 글까지 통째로 붙여넣었을 때, 부탁한 글을 떼어 낸다. 남는 것이 없으면 null
-  const stripAsk = text => { if (!text.includes('[출력 양식]')) return text; const cut = Math.max(...[WEEK_END, '보기에 있는 이름은 옮겨 적지 마.'].map(x => { const i = text.lastIndexOf(x); return i < 0 ? -1 : i + x.length; })); if (cut < 0) return text; const rest = text.slice(cut).trim(); return rest.length < 4 ? null : rest; };
+  const stripAsk = text => { if (!text.includes('[출력 양식]')) return text; const cut = Math.max(...[PLAN_END, LAST].map(x => { const i = text.lastIndexOf(x); return i < 0 ? -1 : i + x.length; })); if (cut < 0) return text; const rest = text.slice(cut).trim(); return rest.length < 4 ? null : rest; };
   const mockCells = (state, m) => Object.entries(m.scores).map(([id, v]) => { const s = state.subjects.find(x => x.id === id) || (state.gone || []).find(x => x.id === id); return `${s ? s.name : '기타'} ${scoreText(v)}`; });
   const SHEET_PROMPT = ['이 성적표(또는 채점 결과) 사진에서 점수를 읽어서 아래 형식으로만 적어 줘. 앱이 이 줄을 읽어.', '사진에 없거나 흐려서 확실하지 않은 값은 - 로 두고 절대 추측하지 마. 이름, 학교, 수험번호는 적지 마.', '학력평가나 모의평가처럼 전국 단위 시험이면 학평, 학원이나 사설 시험이면 사설 이라고 써.', '', '```', '성적 | 날짜 | 시험 이름 | 학평 | 과목 | 원점수 | 표준점수 | 백분위 | 등급', '성적 | 2026-10-14 | 10월 학평 | 학평 | 수학 | 원점수 84 | 표준 131 | 백분위 92 | 등급 2', '성적 | 2026-10-14 | 10월 학평 | 학평 | 영어 | 원점수 87 | - | - | 등급 2', '```', '과목 하나에 한 줄씩. 시험 날짜가 사진에 없으면 먼저 나에게 물어봐.'].join('\n');
   function mockPrompt(state, now) {
-    const h = state.settings.startHour, today = dayKey(now, h), L = ['내 모의고사 기록이야. 점수를 위로하거나 칭찬하지 말고 아래 순서로 분석해 줘.', '1. 과목별로 오르는지 내리는지. 한 번의 변화는 시험 난이도 때문일 수 있으니 원점수보다 백분위와 등급을 먼저 보고, 자료가 적으면 적다고 말해 줘.', '2. 가장 먼저 손봐야 할 것 2가지와 그 근거. 근거는 아래 기록에서만 찾고, 추측이면 추측이라고 써 줘.', '3. 그 2가지를 요일 계획에 반영해서, 고친 요일 계획 전체를 맨 아래 양식으로 적어 줘. 내가 말하지 않은 교재 이름은 지어내지 마.', '', ...context(state, now).filter(x => !x.startsWith('- 모의고사 ') && !/틀린 이유/.test(x)), '', '[모의고사 기록]'];
+    const h = state.settings.startHour, today = dayKey(now, h), L = ['내 모의고사 기록이야. 점수를 위로하거나 칭찬하지 말고 아래 순서로 분석해 줘.', '1. 과목별로 오르는지 내리는지. 한 번의 변화는 시험 난이도 때문일 수 있으니 원점수보다 백분위와 등급을 먼저 보고, 자료가 적으면 적다고 말해 줘.', '2. 가장 먼저 손봐야 할 것 2가지와 그 근거. 근거는 아래 기록에서만 찾고, 추측이면 추측이라고 써 줘.', '3. 그 2가지를 반영한 앞으로 7일 계획을 맨 아래 양식으로 적어 줘. 내가 말하지 않은 교재 이름이나 범위는 지어내지 마.', '', ...context(state, now).filter(x => !x.startsWith('- 모의고사 ') && !/틀린 이유/.test(x)), '', '[모의고사 기록]'];
     for (const m of mocksBy(state).slice(-10)) { L.push(`${m.date} ${m.name} (${m.kind === 'own' ? '학원·사설' : '전국 단위'})`); for (const [id, v] of Object.entries(m.scores)) { const s = state.subjects.find(x => x.id === id) || (state.gone || []).find(x => x.id === id), w = whyText(v); L.push(`  ${s ? s.name : '기타'}: ${scoreText(v)}${v.min ? `, ${v.min}분 걸림` : ''}${w ? `, 틀린 이유 ${w}` : ''}${v.weak ? `, 약했던 부분 ${v.weak}` : ''}`); } }
     const g = state.subjects.filter(s => state.goals[s.id]); if (g.length) L.push('', '[목표 등급] ' + g.map(s => `${s.name} ${state.goals[s.id]}`).join(', '));
     const st = []; for (const s of state.subjects) { const list = mocksBy(state).filter(m => m.scores[s.id]).map(m => ({ date: m.date })), b = studyBefore(state, s.id, list, now); b.forEach((v, i) => { if (v != null) st.push(`- ${s.name}: ${list[i - 1].date} 다음부터 ${list[i].date} 전까지 하루 평균 ${dur(v)}`); }); }
     if (st.length) L.push('', '[시험 사이에 실제로 공부한 시간]', ...st.slice(-18));
     const sp = speedLines(state, now); if (sp.length) L.push('', '[과목별 속도]', ...sp);
-    L.push('', ...weekFormat(state.subjects));
+    L.push(...progressLines(state, now), '', ...span(addDays(today, 1), 7), '', ...planFormat(state.subjects, addDays(today, 1)));
     return L.join('\n');
   }
   function reviewPrompt(state, now) {
-    const h = state.settings.startHour, today = dayKey(now, h), L = ['지난 7일 공부 기록이야. 총 공부 시간 칭찬은 빼고, 계획과 실제가 어긋난 이유를 기록에서 찾아서 다음 주에 바꿀 것 딱 2개만 골라 줘. 기록에 없는 건 추측이라고 말해 줘. 마지막에는 그 2개를 요일 계획에 반영해서, 고친 요일 계획 전체를 맨 아래 양식으로 적어 줘.', '', ...context(state, now), '', '[지난 7일]'];
+    const h = state.settings.startHour, today = dayKey(now, h), L = ['지난 7일 공부 기록이야. 총 공부 시간 칭찬은 빼고, 계획과 실제가 어긋난 이유를 기록에서 찾아서 다음 주에 바꿀 것 딱 2개만 골라 줘. 기록에 없는 건 추측이라고 말해 줘. 마지막에는 그 2개를 반영한 앞으로 7일 계획을 맨 아래 양식으로 적어 줘. 내가 말하지 않은 교재 이름이나 범위는 지어내지 마.', '', ...context(state, now), '', '[지난 7일]'];
     const sp = spentMap(state, now);
     const born = [...state.sessions.map(x => dayKey(x.s, h)), ...state.tasks.map(t => t.date)].sort()[0] || today; // 앱을 쓰기 전 날은 뺀다
     for (let i = 6; i >= 0; i--) {
@@ -985,16 +1081,16 @@
       const subj = [...bySubject(list)].map(([id, v]) => { const s = state.subjects.find(x => x.id === id); return (s ? s.name : '기타') + ' ' + dur(v); }).join(', ');
       L.push(`${short(k)}: 공부 ${dur(sum(list))}${list.length ? ` (${hm(list[0].s)} 시작, ${hm(list[list.length - 1].e)} 끝)` : ''}, 할 일 ${done.length}/${tasks.length}개 완료`);
       if (subj) L.push('  ' + subj);
-      for (const t of tasks.filter(t => !t.done)) L.push(`  못 끝냄: ${t.title}${t.est && !t.auto ? ` 예상 ${t.est}분` : ''}, 실제로 쓴 시간 ${dur(sp.get(t.id) || 0)}`);
-      for (const t of done) { const r = sp.get(t.id); if (t.est && !t.auto && r > 3 && Math.abs(r / t.est - 1) > .4) L.push(`  예상과 다름: ${t.title} 예상 ${t.est}분, 실제 ${Math.round(r)}분${fair(t.est, r) ? '' : ' (타이머를 늦게 켰거나 늦게 끈 것으로 보임)'}`); }
+      for (const t of tasks.filter(t => !t.done)) L.push(`  못 끝냄: ${t.title}${t.range ? ' ' + t.range : ''}${t.est && !t.auto ? ` 예상 ${t.est}분` : ''}, 실제로 쓴 시간 ${dur(sp.get(t.id) || 0)}`);
+      for (const t of done) { const r = sp.get(t.id); if (t.est && !t.auto && r > 3 && Math.abs(r / t.est - 1) > .4) L.push(`  예상과 다름: ${t.title}${t.range ? ' ' + t.range : ''} 예상 ${t.est}분, 실제 ${Math.round(r)}분${fair(t.est, r) ? '' : ' (타이머를 늦게 켰거나 늦게 끈 것으로 보임)'}`); }
     }
     const s = speedLines(state, now); if (s.length) L.push('', '[과목별 속도]', ...s);
     const foc = [0, 0, 0, 0], seen = new Set();
     for (const x of state.sessions) if (x.focus && x.e > now - 7 * 24 * HOUR && !seen.has(x.run)) { seen.add(x.run); foc[x.focus]++; }
     if (foc[1] + foc[2] + foc[3]) L.push('', `[내가 매긴 집중도] 잘 됨 ${foc[3]}번, 보통 ${foc[2]}번, 흐트러짐 ${foc[1]}번`);
-    L.push('', ...weekFormat(state.subjects));
+    L.push(...progressLines(state, now), '', ...span(addDays(today, 1), 7), '', ...planFormat(state.subjects, addDays(today, 1)));
     return L.join('\n');
   }
 
-  return { MIN, HOUR, DOW, pad, keyOf, dayKey, dayStart, addDays, dowOf, diffDays, atMs, dur, clock, clockText, hm, dateText, uid, fresh, normalize, live, clip, sum, daySessions, bySubject, spent, cutOut, fair, isAsk, overrun, habit, pace, spentMap, speeds, remaining, DEFAULT_EST, fixedOn, tasksOn, byOrder, forecast, trim, usual, cells, quick, parsePlan, parseWeek, nameOnly, weekText, weekPrompt, weekFormat, fixPrompt, stripAsk, typicals, FIRST_EST, progress, halves, readDate, readDuration, readRange, readDays, matchSubject, daysText, reviewPrompt, groupsOn, betterUp, WHY, ABS, PCT, METRIC, fullOf, absCut, absGrade, mocksBy, series, studyBefore, trend, whys, scoreText, whyText, mockPrompt, SHEET_PROMPT };
+  return { MIN, HOUR, DOW, pad, keyOf, dayKey, dayStart, addDays, dowOf, diffDays, atMs, dur, clock, clockText, hm, dateText, uid, fresh, normalize, live, clip, sum, daySessions, bySubject, spent, cutOut, fair, isAsk, overrun, habit, pace, spentMap, speeds, remaining, DEFAULT_EST, fixedOn, tasksOn, byOrder, forecast, trim, usual, cells, quick, parsePlan, parseWeek, nameOnly, splitName, weekText, datedText, bookKey, byBook, planPrompt, planFormat, fixPrompt, stripAsk, typicals, FIRST_EST, progress, halves, readDate, readDuration, readRange, readDays, matchSubject, daysText, reviewPrompt, groupsOn, betterUp, WHY, ABS, PCT, METRIC, fullOf, absCut, absGrade, mocksBy, series, studyBefore, trend, whys, scoreText, whyText, mockPrompt, SHEET_PROMPT };
 });
