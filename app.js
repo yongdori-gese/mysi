@@ -5,7 +5,7 @@ const C = window.Core, MIN = C.MIN;
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const now = () => Date.now();
-const VERSION = '1.9.2';
+const VERSION = '1.9.3';
 
 /* ================= 저장 ================= */
 const KEY = 'mysi.state';
@@ -429,7 +429,7 @@ ${!day(k).started && missedR(k).length ? `<button class="banner" data-a="recday"
 <div id="open">${groupsHtml(S, k, f, spd, used, { order: ordering, hide: S.settings.hideDone && open.length })}</div>
 </section>
 ${nagHtml(k) && `<section style="margin-top:14px">${nagHtml(k)}</section>`}
-<section><div class="sechead"><h2>과목별로 재기</h2><span class="sub">오늘 ${C.dur(all)}</span></div>${paceHtml(all)}
+<section><div class="sechead"><h2>과목별 공부시간</h2><span class="sub">${C.dur(all)}</span></div>${paceHtml(all)}
 <div class="subs">${S.subjects.map(s => { const v = by.get(s.id) || 0; return `<button data-a="gosub" data-id="${s.id}" class="${v ? '' : 'zero'}" aria-label="${esc(s.name)} 측정 시작"><i class="dot" style="${col(s.id)}"></i><span class="sn">${esc(s.name)}</span><span class="st">${C.dur(v)}</span></button>`; }).join('')}</div></section></div>
 <aside class="side"><section style="margin-top:12px"><h2>오늘 10분 플래너</h2>${tenHtml(k)}</section></aside></div>`;
 }
@@ -954,12 +954,13 @@ async function copy(text) {
     const t = document.createElement('textarea'); t.value = text; t.style.cssText = 'position:fixed;opacity:0'; ($('#sheet').open ? $('#sheet') : document.body).append(t); t.select(); let ok = false; try { ok = document.execCommand('copy'); } catch (e) {} t.remove(); return ok;
   }
 }
+const nameOrd = n => { const s = n && C.matchSubject(n, S.subjects), i = s ? S.subjects.indexOf(s) : -1; return i >= 0 ? i : n ? 98 : 99; }, bySub = l => [...l].sort((a, b) => nameOrd(a.subject) - nameOrd(b.subject)); // 과목 순서로, 같은 과목은 받은 순서로
 function readPlan(text) {
   clearToast();
   const own = C.stripAsk(text); if (own == null) return toast('이건 AI에게 보낼 글이에요. AI에게 보낸 다음, 받은 답을 넣어 주세요.');
   const books = [...new Map([...S.routines, ...S.tasks.slice(-600)].filter(x => x.subjectId).map(x => [C.bookKey('', x.title), { name: x.title, subject: subj(x.subjectId).name }])).values()], r = C.parseWeek(own, { ...ctxNow(), books });
   if (!(r.items.length + r.dated.length + r.ddays.length + r.fixed.length + r.mocks.length)) { draft = { kind: 'ai', step: 2, text, asks: r.asks, failed: !r.asks.length && own.trim().length > 20 }; drawAi(); return r.asks.length || draft.failed ? undefined : toast(/^\s*https?:\/\/\S+\s*$/.test(own) ? '링크만 왔어요. AI 답 글을 복사해서 붙여넣어 주세요.' : own.trim() ? '날짜나 요일, 과목을 찾지 못했어요. 예) 월수금 국어 기출문제집' : '먼저 AI 답을 붙여넣어 주세요.'); }
-  draft = { kind: 'imp', open: -1, items: r.items.map(x => ({ ...x, on: true })), dated: r.dated.map(x => { const has = S.tasks.some(t => t.date === x.date && bookIs(t, x) && flat(t.range) === flat(x.range) && (t.range || !t.rid)); return { ...x, has, on: x.date >= today() && !has }; }), swap: true, ddays: r.ddays.map(x => ({ ...x, on: !S.ddays.some(y => y.name === x.name && y.date === x.date) })), fixed: r.fixed.map(x => ({ ...x, on: !(x.date && x.date < today()) && !S.fixed.some(y => y.name === x.name && y.start === x.start && (y.date || '') === (x.date || '')) })), mocks: r.mocks.map(x => ({ ...x, on: x.date <= today() && !S.mocks.some(y => y.date === x.date && y.name === x.name && x.scores.every(z => { const s = C.matchSubject(z.subject, S.subjects); return s && y.scores[s.id]; })) })), skipped: r.skipped.concat(r.asks), replace: !r.dated.length && r.items.length * 2 >= S.routines.length }; // 한 주를 통째로 다시 짠 답일 때만 바꾸기가 기본
+  draft = { kind: 'imp', open: -1, items: bySub(r.items).map(x => ({ ...x, on: true })), dated: bySub(r.dated).map(x => { const has = S.tasks.some(t => t.date === x.date && bookIs(t, x) && flat(t.range) === flat(x.range) && (t.range || !t.rid)); return { ...x, has, on: x.date >= today() && !has }; }), swap: true, ddays: r.ddays.map(x => ({ ...x, on: !S.ddays.some(y => y.name === x.name && y.date === x.date) })), fixed: r.fixed.map(x => ({ ...x, on: !(x.date && x.date < today()) && !S.fixed.some(y => y.name === x.name && y.start === x.start && (y.date || '') === (x.date || '')) })), mocks: r.mocks.map(x => ({ ...x, on: x.date <= today() && !S.mocks.some(y => y.date === x.date && y.name === x.name && x.scores.every(z => { const s = C.matchSubject(z.subject, S.subjects); return s && y.scores[s.id]; })) })), skipped: r.skipped.concat(r.asks), replace: !r.dated.length && r.items.length * 2 >= S.routines.length }; // 한 주를 통째로 다시 짠 답일 때만 바꾸기가 기본
   draft.links = linksOf(draft, books); draft.links.forEach(applyLink);
   drawImp();
 }
@@ -1054,7 +1055,7 @@ function clearGo() {
 }
 // 요일 계획에서 빠진 일은 오늘 목록에서도 뺀다. 끝냈거나 이미 재기 시작한 일은 남긴다
 function dropToday(id) { const k = today(), n = now(), d = day(k); S.tasks = S.tasks.filter(t => t.rid !== id || t.done || t.solo || t.date < k || (S.active && S.active.taskId === t.id) || C.spent(S, t.id, n) > 0); if (d.routines) d.routines = d.routines.filter(x => x !== id); }
-function addSubject(name) { const used = S.subjects.map(s => s.color), c = [0, 1, 2, 3, 4, 5, 6, 7].find(x => !used.includes(x)), s = { id: C.uid(), name: name.slice(0, 20), color: c == null ? S.subjects.length % 8 : c }; S.subjects.push(s); return s; }
+function addSubject(name) { const used = S.subjects.map(s => s.color), c = [0, 1, 2, 3, 4, 5, 6, 7].find(x => !used.includes(x)), s = { id: C.uid(), name: name.slice(0, 20), color: C.toneOf(name) ?? (c == null ? S.subjects.length % 8 : c), tone: 1 }; S.subjects.push(s); return s; }
 const subId = n => { if (!n) return null; const s = C.matchSubject(n, S.subjects); return (s || addSubject(n)).id; };
 function importGo() {
   const miss = draft.items.findIndex(x => x.on && x.name.trim() && !x.days.length); // 요일을 안 고른 것이 조용히 빠지지 않게
@@ -1511,7 +1512,7 @@ const A = {
   rsave: () => { const title = val('n1'), d = draft, est = Math.min(900, Math.round(+val('n2'))) || null; if (!title) return toast('문제집이나 인강 이름을 적어 주세요.'); if (!d.days.length) return toast('요일을 하나 이상 골라 주세요.'); commit(() => { const q = C.quick(title, ctx()), v = { title, days: d.days.sort(), subjectId: d.subjectId || (q.subject && (C.matchSubject(q.subject, S.subjects) || {}).id) || null, est, range: val('n3') || undefined, amount: q.amount || null, unit: q.unit || null }; if (d.id) { const w = C.dowOf(today()), r = S.routines.find(x => x.id === d.id); if (r.days.includes(w) && !v.days.includes(w)) dropToday(r.id); const was = bk(r), to = bk(v); if (was !== to || r.title !== v.title) S.tasks.forEach(t => { if (t.range && !t.done && t.date >= today() && bk(t) === was) { t.title = v.title; t.subjectId = v.subjectId; } }); /* 이름을 고치면 앞으로의 날짜별 범위도 따라간다 */ Object.assign(r, v); S.tasks.forEach(t => { if (t.rid === d.id && !t.done && t.date >= today() && !t.solo) { delete t.auto; Object.assign(t, { title: v.title, subjectId: v.subjectId, amount: v.amount, unit: v.unit }, guess(v.est, v.subjectId, v.title, null, true)); } }); } else S.routines.push({ id: C.uid(), ...v }); ensureRoutines(); }, { plan: true }); closeSheet(); },
   rm: (e, b) => { const g = b.dataset.g, id = draft.id; closeSheet(); commit(() => { S[g] = S[g].filter(x => x.id !== id); if (g === 'routines') S.tasks = S.tasks.filter(t => t.rid !== id || t.done || t.date < today() || (S.active && S.active.taskId === t.id)); }, { plan: true, undo: '지웠어요.' }); },
   color: (e) => { draft.color = +e.v; $$('#sheet [data-a=color]').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === e.v)); },
-  subsave: () => { const name = val('n1'), d = draft; if (!name) return toast('과목 이름을 적어 주세요.'); if (S.subjects.some(s => s.name === name && s.id !== d.id)) return toast('같은 이름의 과목이 있어요.'); commit(() => { if (d.id) Object.assign(S.subjects.find(x => x.id === d.id), { name, color: d.color }); else S.subjects.push({ id: C.uid(), name, color: d.color }); }); closeSheet(); },
+  subsave: () => { const name = val('n1'), d = draft; if (!name) return toast('과목 이름을 적어 주세요.'); if (S.subjects.some(s => s.name === name && s.id !== d.id)) return toast('같은 이름의 과목이 있어요.'); commit(() => { if (d.id) Object.assign(S.subjects.find(x => x.id === d.id), { name, color: d.color }); else S.subjects.push({ id: C.uid(), name, color: d.color, tone: 1 }); }); closeSheet(); },
   subdel: () => { const id = draft.id; if (S.active && S.active.subjectId === id) return toast('측정 중인 과목이에요. 먼저 측정을 끝내 주세요.'); closeSheet(); commit(() => { S.gone = (S.gone || []).concat(S.subjects.filter(x => x.id === id)); S.subjects = S.subjects.filter(x => x.id !== id); }, { undo: '과목을 지웠어요.' }); },
   sesssave: () => {
     const d = draft, a = val('n2'), b = val('n3'), h = S.settings.startHour; if (!T5.test(a) || !T5.test(b)) return toast('시작과 끝 시각을 적어 주세요.');

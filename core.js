@@ -45,7 +45,7 @@
     return {
       v: 1, onboarded: false,
       settings: { startHour: 4, begin: '09:00', bed: '00:30', work: 50, rest: 10, restAuto: true, pomo: [25, 5], theme: 'auto', hue: 'pink', sound: true, vibrate: true, notify: false, link: '' },
-      subjects: [['국어', 0], ['수학', 1], ['영어', 2], ['통합과학', 4], ['통합사회', 3], ['한국사', 5]].map(([name, color]) => ({ id: uid(), name, color })),
+      subjects: [['국어', 7], ['수학', 1], ['영어', 3], ['통합과학', 5], ['통합사회', 0], ['한국사', 6]].map(([name, color]) => ({ id: uid(), name, color, tone: 1 })),
       tasks: [], sessions: [], routines: [], fixed: [], ddays: [], mocks: [], goals: {}, days: {}, active: null
     };
   }
@@ -82,9 +82,11 @@
   }
   // 과목은 어디서나 이 순서로 보인다. 직접 만든 과목은 그 뒤에 만든 순서대로
   const ORDER = ['국어', '수학', '영어', '통합과학', '통합사회', '한국사'], rank = x => { const i = ORDER.indexOf(String(x.name).replace(/\s/g, '')); return i < 0 ? ORDER.length : i; };
+  // 정해 둔 과목 색. 빨강, 주황, 노랑, 초록, 파랑, 보라. 전에 쓰던 색은 한 번만 바꾸고(tone), 그 뒤에 직접 고른 색은 그대로 둔다
+  const TONE = [7, 1, 3, 5, 0, 6], toneOf = name => TONE[rank({ name })];
   const bySubjectOrder = l => l.map((x, i) => [x, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(x => x[0]);
   function clean(s) {
-    const d = fresh(), g = s.settings, dg = d.settings, subject = (x, i) => { x.name = text(x.name, 40); x.color = Number.isInteger(x.color) && x.color >= 0 && x.color <= 7 ? x.color : i % 8; return x; };
+    const d = fresh(), g = s.settings, dg = d.settings, subject = (x, i) => { x.name = text(x.name, 40); const t = toneOf(x.name); if (!x.tone && t != null) x.color = t; x.tone = 1; x.color = Number.isInteger(x.color) && x.color >= 0 && x.color <= 7 ? x.color : t != null ? t : i % 8; return x; };
     let i = 0; s.subjects = list(s.subjects, x => okId(x.id) && text(x.name, 40).trim(), x => subject(x, i++)); if (!s.subjects.length) s.subjects = d.subjects; s.subjects = bySubjectOrder(s.subjects);
     if (s.gone) s.gone = list(s.gone, x => okId(x.id) && text(x.name, 40).trim(), x => subject(x, i++));
     for (const k of ['begin', 'bed']) if (!okHm(g[k])) g[k] = dg[k];
@@ -1097,5 +1099,5 @@
     return L.join('\n');
   }
 
-  return { MIN, HOUR, DOW, pad, keyOf, dayKey, dayStart, addDays, dowOf, diffDays, atMs, dur, clock, clockText, hm, dateText, uid, fresh, normalize, live, clip, sum, daySessions, bySubject, spent, cutOut, fair, isAsk, overrun, habit, pace, spentMap, speeds, remaining, DEFAULT_EST, fixedOn, tasksOn, byOrder, forecast, trim, usual, cells, quick, parsePlan, parseWeek, nameOnly, splitName, weekText, datedText, bookKey, byBook, planPrompt, planFormat, fixPrompt, stripAsk, typicals, FIRST_EST, progress, halves, readDate, readDuration, readRange, readDays, matchSubject, daysText, reviewPrompt, groupsOn, betterUp, WHY, ABS, PCT, METRIC, fullOf, absCut, absGrade, mocksBy, series, studyBefore, trend, whys, scoreText, whyText, mockPrompt, SHEET_PROMPT };
+  return { toneOf, MIN, HOUR, DOW, pad, keyOf, dayKey, dayStart, addDays, dowOf, diffDays, atMs, dur, clock, clockText, hm, dateText, uid, fresh, normalize, live, clip, sum, daySessions, bySubject, spent, cutOut, fair, isAsk, overrun, habit, pace, spentMap, speeds, remaining, DEFAULT_EST, fixedOn, tasksOn, byOrder, forecast, trim, usual, cells, quick, parsePlan, parseWeek, nameOnly, splitName, weekText, datedText, bookKey, byBook, planPrompt, planFormat, fixPrompt, stripAsk, typicals, FIRST_EST, progress, halves, readDate, readDuration, readRange, readDays, matchSubject, daysText, reviewPrompt, groupsOn, betterUp, WHY, ABS, PCT, METRIC, fullOf, absCut, absGrade, mocksBy, series, studyBefore, trend, whys, scoreText, whyText, mockPrompt, SHEET_PROMPT };
 });
