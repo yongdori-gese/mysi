@@ -5,7 +5,7 @@ const C = window.Core, MIN = C.MIN;
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const now = () => Date.now();
-const VERSION = '1.9.3';
+const VERSION = '1.9.4';
 
 /* ================= 저장 ================= */
 const KEY = 'mysi.state';
@@ -327,7 +327,7 @@ function ribbon(f, list) {
 }
 
 /* ================= 화면: 오늘 ================= */
-let tab = 'today', ordering = false;
+let tab = 'today', ordering = false, backKey = null; const stay = new Map(); // backKey: 오늘 화면에서 보고 있는 지난 날
 function heroHtml(f, list, tasks) {
   const n = now(), d = day(today()), left = tasks.filter(t => !t.done), all = C.sum(list);
   let ask, big, why = '', more = '';
@@ -367,25 +367,27 @@ function taskHtml(t, f, spd, used, opt = {}) {
     if (u >= 1) m.push(`<span>${C.dur(u)} 함</span>`);
     if (t.moved >= 2) m.push(`<span class="danger">${t.moved}번 미룸</span>`);
   }
+  if (t.gone) { const r = task(t.id), at = r.done ? C.dayKey(r.done, S.settings.startHour) : r.date; return `<li class="task gone"><span class="box" aria-hidden="true">${I.r}</span><button class="body" data-a="edit" data-id="${t.id}"><span class="name"><span class="tx">${esc(t.title)}</span></span>${rangeHtml(t)}<span class="meta"><span>${at === today() ? '오늘' : C.dateText(at)}${r.done ? ' 끝냈어요' : '로 옮겼어요'}</span></span></button></li>`; }
+  if (t.dropped) m.push('<span>안 하기로 함</span>');
   if (t.virtual) return `<li class="task"><button class="body" data-a="vday" data-id="${t.rid}" data-v="${t.date}" style="padding-left:38px"><span class="name">${t.must ? '<span class="must">필수</span>' : ''}${esc(t.title)}</span>${rangeHtml(t)}<span class="meta">${m.join('')}</span></button></li>`;
   return `<li class="task${t.done ? ' done' : ''}${run ? ' running' : ''}${marking === t.id ? ' marking' : ''}" data-id="${t.id}">
-<button class="box" data-a="done" data-id="${t.id}" role="checkbox" aria-checked="${!!t.done}" aria-label="${esc(tn(t))} 완료"><i></i></button>
+<button class="box" data-a="${opt.past ? 'bdone' : 'done'}" data-id="${t.id}" role="checkbox" aria-checked="${!!t.done}" aria-label="${esc(tn(t))} 완료"><i></i></button>
 <button class="body" data-a="edit" data-id="${t.id}"><span class="name">${t.must && !t.done ? '<span class="must">필수</span>' : ''}<span class="tx">${esc(t.title)}</span></span>${rangeHtml(t)}<span class="meta">${m.join('')}</span></button>
-${opt.order && !t.done ? `<span class="grip" data-grip aria-hidden="true">${I.grip}</span>` : t.done ? '' : `<button class="go" data-a="go" data-id="${t.id}" aria-label="${esc(tn(t))} ${run ? '측정 화면 열기' : '측정 시작'}">${run ? I.live : I.play}</button>`}</li>`;
+${opt.past ? t.done ? '' : `<button class="chip tomv" data-a="bmove" data-id="${t.id}" aria-label="${esc(tn(t))} 오늘로 옮기기">오늘로</button>` : opt.order && !t.done ? `<span class="grip" data-grip aria-hidden="true">${I.grip}</span>` : t.done ? '' : `<button class="go" data-a="go" data-id="${t.id}" aria-label="${esc(tn(t))} ${run ? '측정 화면 열기' : '측정 시작'}">${run ? I.live : I.play}</button>`}</li>`;
 }
 // 과목별 묶음. 머리글을 누르면 접히고, 순서 바꾸기 중에는 과목째로 옮긴다.
 function groupsHtml(st, k, f, spd, used, opt = {}) {
-  const fold = S.settings.fold || {}, hide = opt.hide, sunk = t => t.done && t.id !== settling;
+  const fold = S.settings.fold || {}, hide = opt.hide, sunk = t => !opt.past && t.done && t.id !== settling;
   let shown = [...C.groupsOn(st, k)]; const run = !opt.order && k === today() && S.active && S.active.taskId; // 재고 있는 일을 맨 위로
   if (run) shown = shown.map(([id, l]) => [id, [...l.filter(t => t.id === run), ...l.filter(t => t.id !== run)]]);
   if (opt.order) shown = shown.map(([id, l]) => [id, l.filter(t => !t.done)]).filter(([, l]) => l.length);
   else shown = shown.filter(([, l]) => !(hide && l.every(sunk))).map(([id, l]) => [id, [...l.filter(t => !sunk(t)), ...l.filter(sunk)]]);
   return shown.map(([id, l], i) => {
-    const left = l.filter(t => !t.done), shut = fold[id || '-'] && !opt.order, need = left.reduce((m, t) => m + C.remaining(t, spd.get(t.subjectId), used.get(t.id) || 0), 0), name = subj(id).name;
-    const head = `<i class="dot" style="${col(id)}"></i><span class="gn">${esc(name)}</span>${opt.order ? '' : `<span class="gc">${l.length - left.length}/${l.length}</span>`}`;
+    const left = l.filter(t => !t.done && !t.gone && !(opt.past && t.dropped)), shut = fold[id || '-'] && !opt.order, need = left.reduce((m, t) => m + C.remaining(t, spd.get(t.subjectId), used.get(t.id) || 0), 0), name = subj(id).name;
+    const head = `<i class="dot" style="${col(id)}"></i><span class="gn">${esc(name)}</span>${opt.order ? '' : `<span class="gc">${l.filter(t => t.done).length}/${l.length}</span>`}`;
     return `<div class="grp${left.length ? '' : ' all'}">${opt.order
       ? `<div class="gh">${head}</div>`
-      : `<button class="gh" data-a="fold" data-id="${id || '-'}" aria-expanded="${!shut}">${head}<span class="gt">${left.length ? C.dur(need) : '끝'}</span><span class="ch">${shut ? I.dn : I.up}</span></button>`}
+      : `<button class="gh" data-a="fold" data-id="${id || '-'}" aria-expanded="${!shut}">${head}<span class="gt">${left.length ? opt.past ? `${left.length}개 못 함` : C.dur(need) : opt.past && l.some(t => !t.done) ? '' : '끝'}</span><span class="ch">${shut ? I.dn : I.up}</span></button>`}
 ${shut ? '' : `<ul class="tasks">${l.filter(t => !(hide && sunk(t))).map(t => taskHtml(t, f, spd, used, opt)).join('')}</ul>`}</div>`;
   }).join('');
 }
@@ -415,16 +417,39 @@ function nagHtml(k) {
   return `<button class="banner" data-a="nag"><span>${s.exported ? '기록을 보관한 지 한 달이 지났어요' : '기록이 이 기기에만 있어요'}</span><span>파일로 보관</span></button>`;
 }
 const missedR = k => C.tasksOn(S, C.addDays(k, -1)).filter(t => t.rid && !t.done);
+// 지난 날 체크리스트. 다른 날로 옮긴 일도 그 자리에 남긴다
+const firstDay = () => [...S.tasks.map(t => t.date), ...(S.sessions.length ? [C.dayKey(S.sessions[0].s, S.settings.startHour)] : [])].reduce((a, b) => b < a ? b : a, today());
+const undone = k => C.tasksOn(S, k).filter(t => !t.done && !t.dropped);
+function goDay(k) { // 오늘 화면에서 k일을 본다. 오늘이면 돌아온다
+  const was = backKey; backKey = k < today() ? k : null; ordering = false; render(); scrollTo(0, 0);
+  try { if (backKey && !was) history.pushState({ tab: 'today', pushed: true }, ''); else if (!backKey && was && history.state && history.state.pushed && !window.DEMO) history.back(); } catch (e) {}
+}
+function moveBack(l) { for (const t of l) { stay.set(t.id + t.date, t.o); if (t.rid) t.rid = null; delete t.dropped; moveTask(t, today()); } }
+function doneBack(id) { // 그날 해 놓고 체크를 안 했을 때. 날짜는 그대로 두고 그날 끝낸 일로 적는다
+  const t = task(id); if (!t) return; if (t.done) return uncheck(t);
+  const k = t.date, last = S.sessions.filter(x => x.taskId === id && C.dayKey(x.s, S.settings.startHour) === k).reduce((m, x) => Math.max(m, x.e), 0), end = C.dayStart(C.addDays(k, 1), S.settings.startHour) - MIN;
+  buzz(14); marking = id; commit(() => { t.back = { date: k, o: t.o, did: t.did || 0, didMin: t.didMin == null ? null : t.didMin }; t.done = last ? Math.min(last, end) : end; delete t.dropped; if (t.amount) t.did = t.amount; }, { undo: `${C.dateText(k)}에 끝낸 일로 적었어요.` }); marking = null;
+}
+function viewBack(k) {
+  const n = now(), k0 = today(), moved = S.tasks.filter(t => t.date !== k && (t.was || []).includes(k)).map(t => ({ ...t, date: k, done: null, gone: 1, o: stay.has(t.id + k) ? stay.get(t.id + k) : 1e6 })), st = { ...S, tasks: [...S.tasks.filter(t => t.date === k), ...moved] };
+  const all = C.tasksOn(st, k), l = undone(k), ids = new Set(l.map(t => t.id)), f = l.length ? C.forecast({ ...S, tasks: S.tasks.map(t => ids.has(t.id) ? { ...t, date: k0, at: keepAt(t, k0), o: 1e6 } : t) }, k0, n) : null;
+  return `<div class="top"><div class="dayt"><button data-a="goday" data-v="${C.addDays(k, -1)}" aria-label="전날 보기" ${k <= firstDay() ? 'disabled' : ''}>${I.l}</button><h1>${C.dateText(k)}</h1><button data-a="goday" data-v="${C.addDays(k, 1)}" aria-label="다음 날 보기">${I.r}</button></div><button class="link" data-a="goday" data-v="${k0}">오늘 보기</button></div>
+<section style="margin-top:14px">${all.length ? `<div class="sechead"><h2>할 일 <span class="cnt">${all.filter(t => t.done).length}/${all.length}</span></h2>${l.length > 1 ? '<button class="link" data-a="bmoveall">모두 오늘로 옮기기</button>' : ''}</div>
+${l.length ? `<p class="sub" style="margin-bottom:4px">못 한 ${l.length}개를 오늘로 옮기면 오늘은 <b style="color:var(--ink)">${C.clockText(f.end)}</b>에 끝나요.${f.over >= 1 ? ` 취침을 ${C.dur(f.over)} 넘겨요.` : ''}</p>` : ''}
+${groupsHtml(st, k, null, C.speeds(S, n), C.spentMap(S, n), { past: 1 })}
+${l.length ? '<p class="note">내일이나 다른 날로 옮기려면 할 일을 눌러 날짜를 바꾸세요.</p>' : ''}` : '<p class="empty">이 날은 할 일이 없었어요.</p>'}</section>`;
+}
 function viewToday() {
+  if (backKey && backKey < today()) return viewBack(backKey); backKey = null;
   const k = today(), n = now(), f = C.forecast(S, k, n), list = C.daySessions(S, k, n), tasks = C.tasksOn(S, k), spd = C.speeds(S, n), used = C.spentMap(S, n), late = carry();
   const open = tasks.filter(t => !t.done), done = tasks.filter(t => t.done).sort((a, b) => a.done - b.done), by = C.bySubject(list), all = C.sum(list);
   const dd = S.ddays.filter(d => d.date >= k).sort((a, b) => !!b.pin - !!a.pin || (a.date < b.date ? -1 : 1))[0], g = C.diffDays(k, dd ? dd.date : k);
-  return `<div class="top"><h1>${C.dateText(k)}${C.keyOf(new Date(n)) !== k ? ' 밤' : ''}</h1>${dd ? `<button class="link" data-a="todday"><span>${esc(dd.name)}</span>${g ? 'D-' + g : 'D-day'}</button>` : ''}</div>
+  return `<div class="top"><div class="dayt">${firstDay() < k ? `<button data-a="goday" data-v="${C.addDays(k, -1)}" aria-label="전날 보기">${I.l}</button>` : ''}<h1>${C.dateText(k)}${C.keyOf(new Date(n)) !== k ? ' 밤' : ''}</h1></div>${dd ? `<button class="link" data-a="todday"><span>${esc(dd.name)}</span>${g ? 'D-' + g : 'D-day'}</button>` : ''}</div>
 <div class="cols"><div>${heroHtml(f, list, tasks)}
 ${newSw && !S.active ? '<button class="banner" data-a="update"><span>새 버전이 준비됐어요</span><span>바꾸기</span></button>' : ''}
 ${!open.length && tasks.length ? tomorrowHtml(k) : ''}
 ${late.length && !S.active ? `<button class="banner" data-a="carry"><span>전에 못 끝낸 일이 ${late.length}개 있어요</span><span>정리하기</span></button>` : ''}
-${!day(k).started && missedR(k).length ? `<button class="banner" data-a="recday" data-go="rec" data-v="${C.addDays(k, -1)}"><span>어제 요일 계획에서 ${missedR(k).length}개를 못 했어요</span><span>보기</span></button>` : ''}
+${!day(k).started && missedR(k).length ? `<button class="banner" data-a="goday" data-v="${C.addDays(k, -1)}"><span>어제 요일 계획에서 ${missedR(k).length}개를 못 했어요</span><span>보기</span></button>` : ''}
 <section style="margin-top:14px">${tasks.length ? `<div class="sechead"><h2>할 일 <span class="cnt">${done.length}/${tasks.length}</span></h2><span class="row">${done.length > 2 && open.length ? `<button class="link" data-a="hide">${S.settings.hideDone ? '끝낸 일 보기' : '끝낸 일 숨기기'}</button>` : ''}${open.length > 1 ? `<button class="link" data-a="order">${ordering ? '순서 정하기 끝' : '순서 바꾸기'}</button>` : ''}</span></div>` : ''}${open.some(t => t.auto === 2) ? '<p class="sub" style="margin-bottom:4px">처음 하는 일은 어림한 시간이에요. 한 번 재면 그 시간으로 바뀌어요.</p>' : ''}
 <div id="open">${groupsHtml(S, k, f, spd, used, { order: ordering, hide: S.settings.hideDone && open.length })}</div>
 </section>
@@ -671,7 +696,7 @@ function render(force) {
   const html = { today: viewToday, plan: viewPlan, rec: viewRec, set: viewSet }[tab]();
   if (html !== lastHtml || force) {
     const v = $('#view'), f = document.activeElement, key = f && v.contains(f) && f.dataset.a ? [f.dataset.a, f.dataset.id, f.dataset.v] : null;
-    v.innerHTML = html; v.className = tab === 'today' ? '' : 'narrow'; lastHtml = html;
+    v.innerHTML = html; v.className = tab === 'today' && !backKey ? '' : 'narrow'; lastHtml = html;
     if (key) { const g = $$('[data-a]', v).find(x => x.dataset.a === key[0] && x.dataset.id === key[1] && x.dataset.v === key[2]); if (g) g.focus({ preventScroll: true }); }
   }
   $('#nav').innerHTML = TABS.map(([v, l]) => `<button data-a="tab" data-v="${v}" ${tab === v ? 'aria-current="page"' : ''}><svg viewBox="0 0 24 24" aria-hidden="true">${NAV[v]}</svg>${l}</button>`).join('');
@@ -684,11 +709,12 @@ function dock() {
   tick();
 }
 function goTab(v) {
+  if (v === 'today' && tab === v && backKey) return goDay(today());
   if (v === 'today' && tab !== v && history.state && history.state.pushed && !window.DEMO) { ordering = false; tab = 'today'; render(); scrollTo(0, 0); history.back(); return; }
-  if (v !== tab) { ordering = false; const from = tab; tab = v; if (v === 'rec') recKey = today(); try { if (from === 'today') history.pushState({ tab: v, pushed: true }, ''); else if (!history.state || !history.state.pushed) history.pushState({ tab: v, pushed: true }, ''); else history.replaceState({ tab: v, pushed: true }, ''); } catch (e) {} }
+  if (v !== tab) { ordering = false; const from = backKey ? 'back' : tab; backKey = null; tab = v; if (v === 'rec') recKey = today(); try { if (from === 'today') history.pushState({ tab: v, pushed: true }, ''); else if (!history.state || !history.state.pushed) history.pushState({ tab: v, pushed: true }, ''); else history.replaceState({ tab: v, pushed: true }, ''); } catch (e) {} }
   render(); scrollTo(0, 0);
 }
-addEventListener('popstate', () => { if (S && tab !== 'today') { tab = 'today'; render(); scrollTo(0, 0); } });
+addEventListener('popstate', () => { if (S && (tab !== 'today' || backKey)) { backKey = null; tab = 'today'; render(); scrollTo(0, 0); } });
 
 /* ---------- 측정 화면 ---------- */
 let calm = false;
@@ -845,7 +871,7 @@ function saveTask() {
   const v = { title, subjectId: d.subjectId, est: d.est || null, date: d.date, at: /^\d\d:\d\d$/.test(d.at) ? d.at : null, must: d.must, amount, unit: amount ? d.unit : null, link, range: d.range.replace(/\s+/g, ' ').trim() || undefined }, g = d.auto && (!d.est || d.est === d.was) ? { est: d.was, auto: d.auto } : guess(d.est, d.subjectId, title, null, !!v.range); v.est = g.est; v.auto = g.auto;
   if (d.id && !amount) { v.did = 0; v.didMin = null; }
   commit(() => {
-    if (d.id) { const t = task(d.id); if (!t) return; if (t.date !== v.date) { v.o = maxOrder(v.date) + 1; v.did = t.did; } if (t.done && t.date !== v.date) { v.done = null; if (t.back) { v.did = t.back.did; v.didMin = t.back.didMin; } t.back = null; } if (t.subjectId !== v.subjectId) S.sessions.forEach(x => { if (x.taskId === t.id) x.subjectId = v.subjectId; }); Object.assign(t, v); if (v.range) t.rid = null; if (S.active && S.active.taskId === t.id) S.active.subjectId = v.subjectId; }
+    if (d.id) { const t = task(d.id); if (!t) return; if (t.date !== v.date) { if (t.date < today() && !t.done) stay.set(t.id + t.date, t.o); leave(t); v.o = maxOrder(v.date) + 1; v.did = t.did; } if (t.done && t.date !== v.date) { v.done = null; if (t.back) { v.did = t.back.did; v.didMin = t.back.didMin; } t.back = null; } if (t.subjectId !== v.subjectId) S.sessions.forEach(x => { if (x.taskId === t.id) x.subjectId = v.subjectId; }); Object.assign(t, v); if (v.range) t.rid = null; if (S.active && S.active.taskId === t.id) S.active.subjectId = v.subjectId; }
     else if (d.rid) { const x = day(d.home), l = x.routines || (x.routines = []); if (!l.includes(d.rid)) l.push(d.rid); S.tasks.push({ id: C.uid(), rid: v.date === d.home && !v.range ? d.rid : null, solo: true, o: maxOrder(v.date) + 1, ...v }); }
     else S.tasks.push({ id: C.uid(), o: maxOrder(v.date) + 1, ...v });
   }, { plan: true });
@@ -887,7 +913,7 @@ const keepAt = (t, k) => t.at && (k > today() || C.atMs(k, t.at, S.settings.star
 const leave = t => { if (t.date < today() && !t.done) t.was = [...new Set([...(t.was || []), t.date])].slice(-14); };
 function moveTask(t, k) {
   leave(t);
-  const next = t.range ? C.tasksOn(S, k).find(x => x !== t && loose(x) && x.range && bk(x) === bk(t) && !(x.moved && x.date === k && x.from < t.date)) : null, from = t.date; // 어제 못 한 1강은 오늘의 2강보다 먼저
+  const next = t.range ? C.tasksOn(S, k).find(x => x !== t && loose(x) && x.range && bk(x) === bk(t) && !(x.moved && x.date === k && x.from <= t.date)) : null, from = t.date; // 어제 못 한 1강은 오늘의 2강보다 먼저
   t.at = keepAt(t, k); t.date = k; t.o = next ? (next.o || 0) - .5 : maxOrder(k) + 1; t.moved = (t.moved || 0) + 1; if (t.range) t.from = from;
 }
 function split(t, k1, k2) {
@@ -1480,6 +1506,8 @@ const A = {
   iopen: e => { draft.open = +e.v; drawImp(); const i = draft.open >= 0 && $('#sheet [data-g=dated][data-imp=range]'); if (i) i.focus({ preventScroll: true }); }, iswap: e => { draft.swap = !!e.v; drawImp(); },
   topaste: () => { draft = { kind: 'ai', step: 2, text: '' }; drawAi(); },
   sdrop: () => { const run = draft.run; saved(); closeSheet(); commit(() => { S.sessions = S.sessions.filter(x => x.run !== run); }, { undo: '측정 기록을 지웠어요.' }); },
+  goday: e => goDay(e.v), bdone: e => doneBack(e.id), bmove: e => { const t = task(e.id); if (t) commit(() => moveBack([t]), { plan: true, undo: '오늘로 옮겼어요.' }); },
+  bmoveall: () => { const l = undone(backKey); if (l.length) commit(() => moveBack(l), { plan: true, undo: `${l.length}개를 오늘로 옮겼어요.` }); },
   cmove: e => { commit(() => moveTask(task(e.id), C.addDays(today(), +e.v)), { plan: true }); carrySheet(); },
   csplit: e => { commit(() => split(task(e.id), today(), C.addDays(today(), 1)), { plan: true }); carrySheet(); },
   cdrop: e => { commit(() => { task(e.id).dropped = true; }); if (draft && draft.kind === 'carry') draft.gone.push(e.id); carrySheet(); }, cback: e => { commit(() => { task(e.id).dropped = false; }); carrySheet(); },

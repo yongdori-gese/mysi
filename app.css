@@ -480,3 +480,5 @@ a.chip{color:inherit;text-decoration:none}.fz a.chip{color:var(--fg)}
 .pnote{display:grid;gap:10px;margin-top:14px}
 @media (min-width:600px){.cal .ct{font-size:14px}.cal button b{font-size:14px}}
 @media (max-width:350px){.cal .ct{font-size:10px}.cal{gap:3px}.total.all .num{font-size:52px}}
+.dayt{display:flex;align-items:center;min-width:0;flex:none;margin-left:-14px}.dayt h1:first-child{margin-left:14px}.dayt button{flex:none;width:40px;height:48px;display:grid;place-items:center}.dayt svg{width:20px;height:20px}
+.tomv{flex:none;padding:0 13px}.gone .box svg{width:18px;height:18px;color:var(--ink2)}.gone .name,.gone .rng{color:var(--ink2);font-weight:500}
